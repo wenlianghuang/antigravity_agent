@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+"""PyQt6 chat UI backed by Antigravity CLI (agy) with auto-approved permissions."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor
+from PyQt6.QtWidgets import (
+    QApplication,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QPushButton,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from agy_output import (
+    agy_output_usable,
+    clean_agy_output,
+    output_lengths,
+    write_bg_agy_raw_log,
+)
+from background_jobs import BackgroundSummaryManager
+from pty_runner import PipeProcessRunner, PtyProcessRunner
+from report_pdf import ReportMeta, summary_paths_for_csv, write_summary_artifacts
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+STOCK_REPORT_SCRIPT = (
+    PROJECT_ROOT / ".agents" / "skills" / "tw-stock-report" / "fetch_chip_report.py"
+)
+STOCK_KEYWORDS = re.compile(
+    r"台股|籌碼|chip\s*report|tw[- ]?stock|watchlist|更新.*報表|股票報表",
+    re.IGNORECASE,
+)
+REPORT_PATH_PATTERN = re.compile(r"輸出檔案:\s*(.+)")
+AGY_UI_TIMEOUT_MS = int(os.environ.get("AGY_UI_TIMEOUT_MS", "120000"))
+TYPEWRITER_INTERVAL_MS = 20
+TYPEWRITER_CHARS_PER_TICK = 3
+
+
+def resolve_agy_bin() -> str:
+    custom = os.environ.get("AGY_BIN", "").strip()
+    if custom:
+        return custom
+    found = shutil.which("agy")
+    if not found:
+        raise FileNotFoundError("找不到 agy 指令，請先安裝 Antigravity CLI 或設定 AGY_BIN")
+    return found
+
+
+def should_run_stock_report(prompt: str) -> bool:
+    return bool(STOCK_KEYWORDS.search(prompt))
+
+
+def extract_report_path(script_output: str) -> Path | None:
+    match = REPORT_PATH_PATTERN.search(script_output)
+    if match:
+        return Path(match.group(1).strip())
+    reports_dir = PROJECT_ROOT / "reports"
+    candidates = sorted(reports_dir.glob("tw_chip_*.csv"))
+    return candidates[-1] if candidates else None
+
+
+def build_deep_summary_prompt(user_prompt: str, csv_path: Path) -> str:
+    return (
+        f"使用者請求：{user_prompt}\n\n"
+        f"請讀取以下 CSV 檔案（成交量與買賣超單位：張，1張=1000股），"
+        f"撰寫繁體中文「深度籌碼分析報告」，"
+        f"並將完整報告正文直接輸出到 stdout（Markdown）。\n\n"
+        f"CSV 路徑：{csv_path}\n\n"
+        "報告須包含：\n"
+        "1. 每檔股票：收盤價與漲跌、三大法人買賣超方向與解讀、融資融券變化、當沖佔比\n"
+        "2. 跨股票對照（法人態度差異、當沖活躍度比較）\n"
+        "3. 籌碼面風險與短線觀察（客觀描述，勿給明確買賣建議）\n"
+        "4. CSV 檔案路徑\n\n"
+        "流程與輸出要求：\n"
+        "- 必須先讀取 CSV 再分析，不可臆測資料\n"
+        "- 完成初稿後自我檢查數字是否與 CSV 一致，修正後再輸出最終版\n"
+        "- 完整報告必須印在 stdout，不要只寫入檔案，也不要只在 stdout 輸出簡短確認訊息\n"
+        "- 不要加「工作摘要」、「本次工作摘要」或工具操作說明\n"
+    )
+
+
+def build_local_stock_summary(csv_path: Path, csv_text: str) -> str:
+    import csv
+    from io import StringIO
+
+    reader = csv.DictReader(StringIO(csv_text))
+    rows = list(reader)
+    if not rows:
+        return f"籌碼資料已寫入 {csv_path}，但 CSV 為空。"
+
+    lines = [f"台股籌碼摘要（{csv_path.name}）", ""]
+    for row in rows:
+        name = row.get("名稱", "")
+        code = row.get("代碼", "")
+        close = row.get("收盤價", "")
+        spread = row.get("漲跌幅", "")
+        foreign = row.get("外資買賣超_張", "")
+        trust = row.get("投信買賣超_張", "")
+        dealer = row.get("自營商買賣超_張", "")
+        margin_delta = row.get("融資增減_張", "")
+        short_delta = row.get("融券增減_張", "")
+        day_ratio = row.get("當沖佔成交量_%", "")
+        lines.append(f"{name}（{code}）收盤 {close} 元，漲跌幅 {spread}")
+        lines.append(
+            f"  法人：外資 {foreign} 張、投信 {trust} 張、自營 {dealer} 張"
+        )
+        lines.append(
+            f"  信用：融資增減 {margin_delta} 張、融券增減 {short_delta} 張"
+        )
+        lines.append(f"  當沖佔成交量 {day_ratio}%")
+        lines.append("")
+
+    lines.append(f"完整資料：{csv_path}")
+    return "\n".join(lines).strip()
+
+
+def escape_html(text: str) -> str:
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\n", "<br>")
+    )
+
+
+class ChatWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self._script_runner = PipeProcessRunner(self)
+        self._agy_runner = PtyProcessRunner(self)
+        self._bg_manager = BackgroundSummaryManager(resolve_agy_bin, PROJECT_ROOT, self)
+        self._agy_session_active = False
+        self._run_mode = "idle"
+        self._output_buffer = ""
+        self._pending_user_prompt = ""
+        self._stream_chunk_count = 0
+        self._stream_had_live_output = False
+        self._cancel_requested = False
+        self._typewriter_full_text = ""
+        self._typewriter_index = 0
+        self._typewriter_on_complete = None
+
+        self._agy_timeout_timer = QTimer(self)
+        self._agy_timeout_timer.setSingleShot(True)
+        self._agy_timeout_timer.timeout.connect(self._on_agy_timeout)
+
+        self._typewriter_timer = QTimer(self)
+        self._typewriter_timer.timeout.connect(self._on_typewriter_tick)
+
+        self._build_ui()
+        self._wire_events()
+
+    def _build_ui(self) -> None:
+        self.setWindowTitle("Antigravity Chat")
+        self.resize(920, 680)
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+
+        hint = QLabel(
+            "輸入問題後會呼叫 agy CLI（PTY 終端模式，自動核准權限）。"
+            "台股籌碼會先抓取 CSV、顯示本機摘要並產生 baseline 報告；"
+            "agy 讀檔深度分析於背景執行，完成後覆寫為深度版 PDF/Markdown。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #666; padding: 4px 0;")
+        layout.addWidget(hint)
+
+        self.chat_view = QTextEdit()
+        self.chat_view.setReadOnly(True)
+        self.chat_view.setFont(QFont("Menlo", 12))
+        layout.addWidget(self.chat_view, stretch=1)
+
+        self.live_panel = QTextEdit()
+        self.live_panel.setReadOnly(True)
+        self.live_panel.setFont(QFont("Menlo", 12))
+        self.live_panel.setPlaceholderText("Agent 回覆將即時顯示於此…")
+        self.live_panel.setStyleSheet(
+            "background: #f8f8f8; border: 1px solid #ddd; border-radius: 6px; padding: 6px;"
+        )
+        self.live_panel.setVisible(False)
+        self.live_panel.setMaximumHeight(0)
+        layout.addWidget(self.live_panel)
+
+        input_row = QHBoxLayout()
+        self.prompt_input = QLineEdit()
+        self.prompt_input.setPlaceholderText("輸入問題，例如：幫我更新台股籌碼報表")
+        input_row.addWidget(self.prompt_input, stretch=1)
+
+        self.send_button = QPushButton("送出")
+        self.cancel_button = QPushButton("取消")
+        self.cancel_button.setEnabled(False)
+        input_row.addWidget(self.send_button)
+        input_row.addWidget(self.cancel_button)
+        layout.addLayout(input_row)
+
+        self.status_label = QLabel("就緒")
+        self.status_label.setStyleSheet("color: #444; padding-top: 4px;")
+        layout.addWidget(self.status_label)
+
+        self._append_message("system", "歡迎使用 Antigravity Chat UI。")
+        self._append_message(
+            "system",
+            f"專案目錄：{PROJECT_ROOT}\nagy：{self._safe_agy_path()}",
+        )
+
+    def _safe_agy_path(self) -> str:
+        try:
+            return resolve_agy_bin()
+        except FileNotFoundError:
+            return "（未安裝）"
+
+    def _wire_events(self) -> None:
+        self.send_button.clicked.connect(self._on_send)
+        self.cancel_button.clicked.connect(self._on_cancel)
+        for runner in (self._script_runner, self._agy_runner):
+            runner.output.connect(self._on_runner_output)
+            runner.finished.connect(self._on_runner_finished)
+        self._bg_manager.job_started.connect(self._on_bg_job_started)
+        self._bg_manager.job_finished.connect(self._on_bg_job_finished)
+
+        send_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Return), self)
+        send_shortcut.activated.connect(self._on_send)
+
+    def _append_message(self, role: str, text: str) -> None:
+        styles = {
+            "user": ("#e8f1ff", "#123b80", "你"),
+            "assistant": ("#f4f4f4", "#222", "Agent"),
+            "system": ("#fff8e8", "#6a4d00", "系統"),
+        }
+        bg, fg, label = styles.get(role, styles["assistant"])
+        block = (
+            f'<div style="margin: 10px 0; padding: 10px 12px; background:{bg}; '
+            f'color:{fg}; border-radius: 8px;">'
+            f'<div style="font-weight: 600; margin-bottom: 6px;">{label}</div>'
+            f'<div>{escape_html(text)}</div></div>'
+        )
+        self.chat_view.append(block)
+        self.chat_view.verticalScrollBar().setValue(
+            self.chat_view.verticalScrollBar().maximum()
+        )
+
+    def _show_live_panel(self, visible: bool) -> None:
+        self.live_panel.setVisible(visible)
+        self.live_panel.setMaximumHeight(180 if visible else 0)
+        if visible:
+            self.live_panel.clear()
+        else:
+            self.live_panel.clear()
+
+    def _append_live_chunk(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self._stream_had_live_output = True
+        cursor = self.live_panel.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(chunk)
+        self.live_panel.setTextCursor(cursor)
+        self.live_panel.verticalScrollBar().setValue(
+            self.live_panel.verticalScrollBar().maximum()
+        )
+
+    def _set_live_panel_text(self, text: str) -> None:
+        self.live_panel.setPlainText(text)
+        self.live_panel.verticalScrollBar().setValue(
+            self.live_panel.verticalScrollBar().maximum()
+        )
+
+    def _foreground_busy(self) -> bool:
+        return self._script_runner.is_running() or self._agy_runner.is_running()
+
+    def _set_busy(self, busy: bool, status: str) -> None:
+        self.send_button.setEnabled(not busy)
+        self.prompt_input.setEnabled(not busy)
+        self._refresh_cancel_button(foreground_busy=busy)
+        self.status_label.setText(status)
+
+    def _refresh_cancel_button(self, *, foreground_busy: bool | None = None) -> None:
+        if foreground_busy is None:
+            foreground_busy = (
+                self._foreground_busy() or self._typewriter_timer.isActive()
+            )
+        bg_busy = self._bg_manager.active_count() > 0
+        self.cancel_button.setEnabled(foreground_busy or bg_busy)
+
+    def _is_agy_mode(self) -> bool:
+        return self._run_mode == "agy"
+
+    def _idle_status(self) -> str:
+        bg = self._bg_manager.active_count()
+        if bg:
+            return f"就緒（背景任務 {bg} 項進行中）"
+        return "就緒"
+
+    def _reset_stream_state(self) -> None:
+        self._stream_chunk_count = 0
+        self._stream_had_live_output = False
+        self._cancel_requested = False
+
+    def _start_agy_timeout(self) -> None:
+        self._agy_timeout_timer.start(AGY_UI_TIMEOUT_MS)
+
+    def _stop_agy_timeout(self) -> None:
+        self._agy_timeout_timer.stop()
+
+    def _on_agy_timeout(self) -> None:
+        if not self._agy_runner.is_running() or not self._is_agy_mode():
+            return
+        self._append_message(
+            "system",
+            f"agy 超過 {AGY_UI_TIMEOUT_MS // 1000} 秒仍無完成，已中止。",
+        )
+        self._cancel_requested = True
+        self._agy_runner.kill()
+
+    def _on_send(self) -> None:
+        if self._foreground_busy() or self._typewriter_timer.isActive():
+            return
+
+        prompt = self.prompt_input.text().strip()
+        if not prompt:
+            return
+
+        self.prompt_input.clear()
+        self._append_message("user", prompt)
+        self._pending_user_prompt = prompt
+
+        if should_run_stock_report(prompt):
+            self._start_stock_report()
+        else:
+            self._start_agy(prompt)
+
+    def _start_stock_report(self) -> None:
+        if not STOCK_REPORT_SCRIPT.exists():
+            self._append_message("system", f"找不到腳本：{STOCK_REPORT_SCRIPT}")
+            return
+
+        python_bin = sys.executable
+        args = [str(STOCK_REPORT_SCRIPT)]
+        self._append_message(
+            "system",
+            "偵測到台股籌碼需求：執行 tw-stock-report 抓取資料…",
+        )
+        self._run_mode = "stock_script"
+        self._output_buffer = ""
+        self._reset_stream_state()
+        self._show_live_panel(False)
+        self._set_busy(True, "抓取籌碼資料…")
+        self._script_runner.start(python_bin, args, PROJECT_ROOT)
+
+    def _start_agy(self, prompt: str) -> None:
+        try:
+            agy_bin = resolve_agy_bin()
+        except FileNotFoundError as exc:
+            self._append_message("system", str(exc))
+            return
+
+        args = [
+            "-p",
+            prompt,
+            "--dangerously-skip-permissions",
+            "--print-timeout",
+            "10m",
+        ]
+        if self._agy_session_active:
+            args = ["-c", *args]
+
+        self._run_mode = "agy"
+        self._output_buffer = ""
+        self._reset_stream_state()
+        self._show_live_panel(True)
+        self._set_busy(True, "agy 執行中（PTY 即時輸出，已自動核准權限）…")
+        self._start_agy_timeout()
+        self._agy_runner.start(agy_bin, args, PROJECT_ROOT)
+
+    def _enqueue_background_summary(self, csv_path: Path, csv_text: str) -> None:
+        prompt = build_deep_summary_prompt(self._pending_user_prompt, csv_path)
+        job_id = BackgroundSummaryManager.make_job_id(csv_path)
+        started = self._bg_manager.start_job(job_id, prompt, csv_path, csv_text)
+        if started:
+            self._append_message(
+                "system",
+                f"背景深度分析已啟動（{csv_path.name}，agy 將讀取 CSV 分析），"
+                "完成後會覆寫 baseline 報告。",
+            )
+            if not self._foreground_busy() and not self._typewriter_timer.isActive():
+                self.status_label.setText(self._idle_status())
+            return
+
+        self._append_message(
+            "system",
+            "無法啟動背景 agy（可能未安裝 agy），僅保留本機摘要與 CSV。",
+        )
+
+    def _on_bg_job_started(self, job_id: str, csv_name: str) -> None:
+        self._refresh_cancel_button()
+        if not self._foreground_busy() and not self._typewriter_timer.isActive():
+            self.status_label.setText(self._idle_status())
+
+    def _on_bg_job_finished(
+        self,
+        job_id: str,
+        exit_code: int,
+        text: str,
+        csv_path: Path,
+        csv_text: str,
+        duration_sec: float,
+    ) -> None:
+        if exit_code == 0 and agy_output_usable(text):
+            summary_text = clean_agy_output(text)
+            meta = ReportMeta(
+                source="agy 深度分析",
+                version="deep",
+                duration_sec=duration_sec,
+                job_id=job_id,
+                exit_code=exit_code,
+            )
+            md_path, pdf_path = write_summary_artifacts(csv_path, summary_text, meta)
+            lines = [
+                f"背景深度報告已完成（agy，耗時 {duration_sec:.1f} 秒）",
+                f"Markdown：{md_path}",
+            ]
+            if pdf_path:
+                lines.append(f"PDF：{pdf_path}")
+            else:
+                lines.append("PDF：產生失敗（請確認已安裝 fpdf2 且系統有中文字型）")
+            self._append_message("system", "\n".join(lines))
+        else:
+            raw_len, cleaned_len = output_lengths(text)
+            log_path = write_bg_agy_raw_log(csv_path.parent, job_id, text)
+            if exit_code != 0:
+                reason = f"exit {exit_code}"
+            else:
+                reason = f"stdout 僅 {raw_len} 字（清理後 {cleaned_len} 字）"
+            baseline_md, _ = summary_paths_for_csv(csv_path)
+            self._append_message(
+                "system",
+                f"背景 agy 深度分析未完成（{job_id}，{reason}，耗時 {duration_sec:.1f} 秒）。\n"
+                f"baseline 報告仍保留：{baseline_md}\n"
+                f"原始輸出 log：{log_path}",
+            )
+
+        if not self._foreground_busy() and not self._typewriter_timer.isActive():
+            self.status_label.setText(self._idle_status())
+        self._refresh_cancel_button()
+
+    def _handle_stock_script_finished(self, exit_code: int) -> None:
+        text = self._output_buffer.strip()
+        if exit_code != 0:
+            self._set_busy(False, f"結束（exit {exit_code}）")
+            self._append_message("system", f"籌碼腳本失敗，exit code = {exit_code}")
+            if text:
+                self._append_message("assistant", text)
+            self._run_mode = "idle"
+            return
+
+        csv_path = extract_report_path(text)
+        if not csv_path or not csv_path.exists():
+            self._set_busy(False, "完成")
+            self._append_message("system", "腳本完成但找不到輸出 CSV。")
+            self._run_mode = "idle"
+            return
+
+        csv_text = csv_path.read_text(encoding="utf-8-sig")
+        local_summary = build_local_stock_summary(csv_path, csv_text)
+
+        self._append_message(
+            "system",
+            f"籌碼 CSV 已產生：{csv_path}\n以下為即時本機摘要，深度分析於背景進行中。",
+        )
+        self._append_message("assistant", local_summary)
+
+        baseline_meta = ReportMeta(source="本機模板", version="baseline")
+        md_path, pdf_path = write_summary_artifacts(csv_path, local_summary, baseline_meta)
+        baseline_lines = [
+            "已產生 baseline 報告（本機模板，供即時查閱）：",
+            f"Markdown：{md_path}",
+        ]
+        if pdf_path:
+            baseline_lines.append(f"PDF：{pdf_path}")
+        self._append_message("system", "\n".join(baseline_lines))
+
+        self._run_mode = "idle"
+        self._set_busy(False, self._idle_status())
+        self._enqueue_background_summary(csv_path, csv_text)
+
+    def _finalize_assistant_message(self, text: str, *, used_typewriter: bool) -> None:
+        self._show_live_panel(False)
+        self._append_message("assistant", text)
+        suffix = "（打字機效果）" if used_typewriter else ""
+        self._set_busy(False, f"完成{suffix}" if not self._bg_manager.active_count() else self._idle_status())
+
+    def _start_typewriter(self, text: str, on_complete) -> None:
+        self._typewriter_full_text = text
+        self._typewriter_index = 0
+        self._typewriter_on_complete = on_complete
+        self._show_live_panel(True)
+        self._set_live_panel_text("")
+        self._set_busy(True, "打字機輸出中…")
+        self._typewriter_timer.start(TYPEWRITER_INTERVAL_MS)
+
+    def _on_typewriter_tick(self) -> None:
+        self._typewriter_index += TYPEWRITER_CHARS_PER_TICK
+        partial = self._typewriter_full_text[: self._typewriter_index]
+        self._set_live_panel_text(partial)
+
+        if self._typewriter_index >= len(self._typewriter_full_text):
+            self._typewriter_timer.stop()
+            on_complete = self._typewriter_on_complete
+            self._typewriter_on_complete = None
+            if on_complete:
+                on_complete(self._typewriter_full_text)
+
+    def _present_agy_response(self, text: str, *, exit_code: int) -> None:
+        self._stop_agy_timeout()
+
+        if exit_code == 0 and text:
+            text = clean_agy_output(text)
+            use_typewriter = (
+                self._stream_chunk_count <= 1 and not self._stream_had_live_output
+            )
+            if use_typewriter:
+                def _done(final_text: str) -> None:
+                    self._agy_session_active = True
+                    self._finalize_assistant_message(final_text, used_typewriter=True)
+                    self._run_mode = "idle"
+
+                self._start_typewriter(text, _done)
+                return
+
+            self._agy_session_active = True
+            self._finalize_assistant_message(text, used_typewriter=False)
+        elif self._cancel_requested:
+            self._show_live_panel(False)
+            self._set_busy(False, "已取消")
+            self._append_message("system", "已取消執行。")
+            if text:
+                self._append_message("assistant", text)
+        elif exit_code == 0:
+            self._show_live_panel(False)
+            self._append_message("assistant", "（執行完成，但沒有文字輸出）")
+            self._set_busy(False, "完成")
+        else:
+            self._show_live_panel(False)
+            self._set_busy(False, f"結束（exit {exit_code}）")
+            self._append_message("system", f"agy 執行失敗，exit code = {exit_code}")
+            if text:
+                self._append_message("assistant", text)
+
+        self._run_mode = "idle"
+
+    def _on_runner_output(self, chunk: str) -> None:
+        self._output_buffer += chunk
+        self._stream_chunk_count += 1
+        size = len(self._output_buffer.strip())
+        if self._is_agy_mode():
+            self._append_live_chunk(chunk)
+            if size:
+                self.status_label.setText(f"執行中… 已接收 {size} 字元")
+        elif size:
+            self.status_label.setText(f"執行中… 已接收 {size} 字元")
+
+    def _on_runner_finished(self, exit_code: int) -> None:
+        if self._typewriter_timer.isActive():
+            self._typewriter_timer.stop()
+
+        if self._run_mode == "stock_script":
+            self._handle_stock_script_finished(exit_code)
+            return
+
+        if self._is_agy_mode():
+            text = clean_agy_output(self._output_buffer.strip())
+            if self._stream_had_live_output and text and exit_code == 0:
+                self.live_panel.setPlainText(text)
+            self._present_agy_response(text, exit_code=exit_code)
+            return
+
+        self._run_mode = "idle"
+
+    def _on_cancel(self) -> None:
+        if self._typewriter_timer.isActive():
+            self._typewriter_timer.stop()
+            self._typewriter_on_complete = None
+            self._show_live_panel(False)
+            self._set_busy(False, self._idle_status())
+            self._append_message("system", "已取消打字機輸出。")
+            return
+
+        if self._agy_runner.is_running():
+            self._cancel_requested = True
+            self._stop_agy_timeout()
+            self._agy_runner.kill()
+            return
+
+        if self._script_runner.is_running():
+            self._cancel_requested = True
+            self._script_runner.kill()
+            return
+
+        if self._bg_manager.active_count():
+            cancelled = self._bg_manager.cancel_all()
+            self._append_message("system", f"已取消 {cancelled} 項背景深度分析。")
+            self.status_label.setText(self._idle_status())
+            self._refresh_cancel_button()
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    window = ChatWindow()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
