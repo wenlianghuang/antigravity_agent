@@ -25,6 +25,14 @@ COMMANDS: dict[str, tuple[Path, str | None]] = {
         ROOT / ".agents" / "skills" / "process-guardian" / "kill_high_cpu.py",
         None,
     ),
+    "journal": (
+        ROOT / ".agents" / "skills" / "journal-podcast" / "process_episode.py",
+        "podcast",
+    ),
+    "podcast": (
+        ROOT / ".agents" / "skills" / "podcast-summary" / "process_episode.py",
+        "podcast",
+    ),
 }
 
 

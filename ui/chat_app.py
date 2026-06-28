@@ -30,6 +30,13 @@ from agy_output import (
     write_bg_agy_raw_log,
 )
 from background_jobs import BackgroundSummaryManager
+from podcast_jobs import BackgroundPodcastManager
+from podcast_output import (
+    extract_podcast_artifacts,
+    open_local_file,
+    podcast_progress_status,
+    read_summary_body,
+)
 from pty_runner import PipeProcessRunner, PtyProcessRunner
 from report_pdf import ReportMeta, summary_paths_for_csv, write_summary_artifacts
 from skill_router import (
@@ -42,6 +49,9 @@ from skill_router import (
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STOCK_REPORT_SCRIPT = (
     PROJECT_ROOT / ".agents" / "skills" / "tw-stock-report" / "fetch_chip_report.py"
+)
+PODCAST_SUMMARY_SCRIPT = (
+    PROJECT_ROOT / ".agents" / "skills" / "podcast-summary" / "process_episode.py"
 )
 REPORT_PATH_PATTERN = re.compile(r"輸出檔案:\s*(.+)")
 AGY_UI_TIMEOUT_MS = int(os.environ.get("AGY_UI_TIMEOUT_MS", "120000"))
@@ -138,6 +148,10 @@ class ChatWindow(QMainWindow):
         self._script_runner = PipeProcessRunner(self)
         self._agy_runner = PtyProcessRunner(self)
         self._bg_manager = BackgroundSummaryManager(resolve_agy_bin, PROJECT_ROOT, self)
+        self._podcast_bg_manager = BackgroundPodcastManager(PROJECT_ROOT, self)
+        self._active_podcast_job_id = ""
+        self._active_podcast_feed_id = ""
+        self._podcast_status = ""
         self._agy_session_active = False
         self._run_mode = "idle"
         self._active_skill_id = ""
@@ -169,8 +183,9 @@ class ChatWindow(QMainWindow):
         layout = QVBoxLayout(central)
 
         hint = QLabel(
-            "輸入問題或 slash 指令（/stock、/url、/guardian、/server）。"
+            "輸入問題或 slash 指令（/stock、/url、/guardian、/server、/journal、/pivot）。"
             "台股籌碼會先抓取 CSV、顯示本機摘要並產生 baseline 報告；"
+            "Journal / Pivot 於背景執行（Whisper + 摘要），完成後顯示正文與 PDF；"
             "其他 skill 直接執行對應腳本；未匹配時交給 agy CLI。"
         )
         hint.setWordWrap(True)
@@ -196,9 +211,15 @@ class ChatWindow(QMainWindow):
         input_row = QHBoxLayout()
         self.prompt_input = QLineEdit()
         self.prompt_input.setPlaceholderText(
-            "輸入問題或 /stock、/url https://…、/guardian、/server"
+            "輸入問題或 /stock、/url https://…、/guardian、/server、/journal、/pivot"
         )
         input_row.addWidget(self.prompt_input, stretch=1)
+
+        self.open_podcast_pdf_button = QPushButton("開啟 Podcast PDF")
+        self.open_podcast_pdf_button.setEnabled(False)
+        self.open_podcast_pdf_button.clicked.connect(self._on_open_podcast_pdf)
+        self._latest_podcast_pdf: Path | None = None
+        input_row.addWidget(self.open_podcast_pdf_button)
 
         self.send_button = QPushButton("送出")
         self.cancel_button = QPushButton("取消")
@@ -231,6 +252,9 @@ class ChatWindow(QMainWindow):
             runner.finished.connect(self._on_runner_finished)
         self._bg_manager.job_started.connect(self._on_bg_job_started)
         self._bg_manager.job_finished.connect(self._on_bg_job_finished)
+        self._podcast_bg_manager.job_started.connect(self._on_podcast_job_started)
+        self._podcast_bg_manager.job_output.connect(self._on_podcast_job_output)
+        self._podcast_bg_manager.job_finished.connect(self._on_podcast_job_finished)
 
         send_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Return), self)
         send_shortcut.activated.connect(self._on_send)
@@ -293,16 +317,25 @@ class ChatWindow(QMainWindow):
             foreground_busy = (
                 self._foreground_busy() or self._typewriter_timer.isActive()
             )
-        bg_busy = self._bg_manager.active_count() > 0
+        bg_busy = (
+            self._bg_manager.active_count() > 0
+            or self._podcast_bg_manager.active_count() > 0
+        )
         self.cancel_button.setEnabled(foreground_busy or bg_busy)
 
     def _is_agy_mode(self) -> bool:
         return self._run_mode == "agy"
 
     def _idle_status(self) -> str:
-        bg = self._bg_manager.active_count()
-        if bg:
-            return f"就緒（背景任務 {bg} 項進行中）"
+        stock_bg = self._bg_manager.active_count()
+        journal_bg = self._podcast_bg_manager.active_count()
+        if stock_bg or journal_bg:
+            parts: list[str] = []
+            if stock_bg:
+                parts.append(f"籌碼 {stock_bg}")
+            if journal_bg:
+                parts.append(f"Podcast {journal_bg}")
+            return f"就緒（背景：{', '.join(parts)}）"
         return "就緒"
 
     def _reset_stream_state(self) -> None:
@@ -343,6 +376,8 @@ class ChatWindow(QMainWindow):
             self._start_agy(prompt)
         elif route.skill_id == "stock-report":
             self._start_stock_report(route)
+        elif route.skill_id == "podcast-summary":
+            self._start_podcast_summary(route)
         elif not route.args and route.skill_id == "url-checker":
             self._append_message("system", route.system_message)
         else:
@@ -366,6 +401,37 @@ class ChatWindow(QMainWindow):
         self._show_live_panel(False)
         self._set_busy(True, "抓取籌碼資料…")
         self._script_runner.start(python_bin, args, PROJECT_ROOT)
+
+    def _start_podcast_summary(self, route: SkillRoute) -> None:
+        if not PODCAST_SUMMARY_SCRIPT.exists():
+            self._append_message("system", f"找不到腳本：{PODCAST_SUMMARY_SCRIPT}")
+            return
+
+        feed_id = route.feed_id or "journal"
+        job_id = BackgroundPodcastManager.make_job_id(feed_id)
+        started = self._podcast_bg_manager.start_job(
+            job_id,
+            feed_id,
+            PODCAST_SUMMARY_SCRIPT,
+            route.args,
+        )
+        if not started:
+            self._append_message("system", "無法啟動 Podcast 背景任務。")
+            return
+
+        self._active_podcast_job_id = job_id
+        self._active_podcast_feed_id = feed_id
+        self._podcast_status = route.status
+        self._append_message("system", route.system_message)
+        self._append_message(
+            "system",
+            "處理中：RSS → 本機 Whisper 轉錄 → agy 繁中摘要 → PDF。"
+            "你可以繼續輸入其他問題；進度顯示於下方即時面板。",
+        )
+        self._show_live_panel(True)
+        self._set_live_panel_text("")
+        self.status_label.setText(route.status)
+        self._refresh_cancel_button()
 
     def _start_skill(self, route: SkillRoute, prompt: str) -> None:
         if not route.script.exists():
@@ -480,6 +546,95 @@ class ChatWindow(QMainWindow):
         if not self._foreground_busy() and not self._typewriter_timer.isActive():
             self.status_label.setText(self._idle_status())
         self._refresh_cancel_button()
+
+    def _on_podcast_job_started(self, job_id: str, feed_id: str) -> None:
+        self._refresh_cancel_button()
+        if job_id == self._active_podcast_job_id:
+            self.status_label.setText(
+                self._podcast_status or f"Podcast ({feed_id}) 背景處理中…"
+            )
+
+    def _on_podcast_job_output(self, job_id: str, chunk: str) -> None:
+        if job_id != self._active_podcast_job_id:
+            return
+        self._append_live_chunk(chunk)
+        self._podcast_status = podcast_progress_status(
+            chunk, current=self._podcast_status
+        )
+        self.status_label.setText(self._podcast_status)
+
+    def _on_podcast_job_finished(
+        self,
+        job_id: str,
+        feed_id: str,
+        exit_code: int,
+        output: str,
+        duration_sec: float,
+    ) -> None:
+        if job_id == self._active_podcast_job_id:
+            self._active_podcast_job_id = ""
+            self._active_podcast_feed_id = ""
+            self._show_live_panel(False)
+
+        feed_label = feed_id or "podcast"
+        if exit_code != 0:
+            self._append_message(
+                "system",
+                f"Podcast 背景任務失敗（{feed_label}，{job_id}，exit {exit_code}，"
+                f"耗時 {duration_sec:.1f} 秒）。",
+            )
+            if output:
+                tail = output[-2000:] if len(output) > 2000 else output
+                self._append_message("assistant", tail)
+        else:
+            artifacts = extract_podcast_artifacts(output)
+            if artifacts.summary_md and artifacts.summary_md.exists():
+                summary_body = read_summary_body(artifacts.summary_md)
+                self._append_message(
+                    "system",
+                    f"{feed_label} 摘要已完成（耗時 {duration_sec:.1f} 秒）。",
+                )
+                self._append_message("assistant", summary_body)
+                lines = []
+                if artifacts.transcript:
+                    lines.append(f"逐字稿：{artifacts.transcript}")
+                lines.append(f"Markdown：{artifacts.summary_md}")
+                if artifacts.summary_pdf:
+                    lines.append(f"PDF：{artifacts.summary_pdf}")
+                    self._set_latest_podcast_pdf(artifacts.summary_pdf)
+                    pdf_uri = artifacts.summary_pdf.resolve().as_uri()
+                    lines.append(f"PDF 連結：{pdf_uri}")
+                else:
+                    self._set_latest_podcast_pdf(None)
+                    lines.append("PDF：未產生（請確認 fpdf2 與中文字型）")
+                self._append_message("system", "\n".join(lines))
+            elif artifacts.transcript:
+                self._append_message(
+                    "system",
+                    f"{feed_label} 逐字稿已完成（耗時 {duration_sec:.1f} 秒）。\n"
+                    f"逐字稿：{artifacts.transcript}",
+                )
+            elif output:
+                self._append_message("assistant", output)
+            else:
+                self._append_message("system", "Podcast 任務完成，但找不到輸出檔案。")
+
+        if not self._foreground_busy() and not self._typewriter_timer.isActive():
+            self.status_label.setText(self._idle_status())
+        self._refresh_cancel_button()
+
+    def _set_latest_podcast_pdf(self, path: Path | None) -> None:
+        self._latest_podcast_pdf = path
+        self.open_podcast_pdf_button.setEnabled(path is not None and path.exists())
+
+    def _on_open_podcast_pdf(self) -> None:
+        if self._latest_podcast_pdf is None:
+            return
+        if not open_local_file(self._latest_podcast_pdf):
+            self._append_message(
+                "system",
+                f"無法開啟 PDF：{self._latest_podcast_pdf}",
+            )
 
     def _handle_skill_script_finished(self, exit_code: int) -> None:
         text = self._output_buffer.strip()
@@ -668,8 +823,21 @@ class ChatWindow(QMainWindow):
         if self._bg_manager.active_count():
             cancelled = self._bg_manager.cancel_all()
             self._append_message("system", f"已取消 {cancelled} 項背景深度分析。")
+
+        podcast_cancelled = 0
+        if self._podcast_bg_manager.active_count():
+            podcast_cancelled = self._podcast_bg_manager.cancel_all()
+            self._active_podcast_job_id = ""
+            self._active_podcast_feed_id = ""
+            self._show_live_panel(False)
+            self._append_message(
+                "system",
+                f"已取消 {podcast_cancelled} 項 Podcast 背景任務。",
+            )
+
+        if not self._foreground_busy() and not self._typewriter_timer.isActive():
             self.status_label.setText(self._idle_status())
-            self._refresh_cancel_button()
+        self._refresh_cancel_button()
 
 
 def main() -> int:

@@ -1,3 +1,14 @@
+# 啟動 Chat UI
+
+```bash
+uv sync --extra ui --extra podcast
+uv run --extra ui --extra podcast python main.py chat
+```
+
+---
+
+# Slash 指令範例
+
 / stock
 幫我更新台股籌碼報表
 
@@ -9,3 +20,35 @@
 
 / server 9000
 啟動 FastAPI 伺服器
+
+/ journal
+The Journal. 繁中摘要（背景：Whisper → agy → PDF）
+
+/ journal force
+強制重新處理 Journal 最新一集
+
+/ pivot
+Pivot 繁中摘要（背景執行）
+
+/ pivot force
+強制重新處理 Pivot 最新一集
+
+/ pivot podscripts
+Pivot 改用 Podscripts 逐字稿，跳過 Whisper
+
+---
+
+# CLI（不加 Chat UI）
+
+```bash
+# 列出 feed
+uv run --extra podcast python main.py podcast --list-feeds
+
+# Journal 最新一集
+uv run --extra podcast python main.py podcast --feed journal --latest
+
+# Pivot 最新一集
+uv run --extra podcast python main.py podcast --feed pivot --latest
+```
+
+輸出目錄：`reports/journal/`、`reports/pivot/`（摘要含統一 `feed_id` metadata，供日後週報融合）

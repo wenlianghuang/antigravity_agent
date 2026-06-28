@@ -25,6 +25,24 @@ DEV_SERVER_KEYWORDS = re.compile(
     r"fastapi|dev[- ]?server|開發伺服器|啟動伺服器|啟動.*api|auto[- ]?developer",
     re.IGNORECASE,
 )
+JOURNAL_PODCAST_KEYWORDS = re.compile(
+    r"journal\.?|the journal|"
+    r"華爾街日報.*podcast|wsj.*podcast|journal[- ]?podcast",
+    re.IGNORECASE,
+)
+PIVOT_PODCAST_KEYWORDS = re.compile(
+    r"\bpivot\b|kara swisher|scott galloway|pivot[- ]?podcast",
+    re.IGNORECASE,
+)
+GENERIC_PODCAST_KEYWORDS = re.compile(
+    r"podcast.*摘要|podcast.*总结|podcast.*總結",
+    re.IGNORECASE,
+)
+
+PODCAST_FEED_LABELS: dict[str, str] = {
+    "journal": "The Journal.",
+    "pivot": "Pivot",
+}
 
 SLASH_ALIASES: dict[str, str] = {
     "stock": "stock-report",
@@ -39,6 +57,19 @@ SLASH_ALIASES: dict[str, str] = {
     "server": "dev-server",
     "dev-server": "dev-server",
     "dev": "dev-server",
+    "journal": "podcast-summary",
+    "journal-podcast": "podcast-summary",
+    "pivot": "podcast-summary",
+    "pivot-podcast": "podcast-summary",
+    "podcast": "podcast-summary",
+}
+
+SLASH_PODCAST_FEED: dict[str, str] = {
+    "journal": "journal",
+    "journal-podcast": "journal",
+    "pivot": "pivot",
+    "pivot-podcast": "pivot",
+    "podcast": "journal",
 }
 
 
@@ -50,6 +81,7 @@ class SkillRoute:
     args: list[str]
     status: str
     system_message: str
+    feed_id: str = ""
 
 
 def _skills_dir(project_root: Path) -> Path:
@@ -106,6 +138,15 @@ def route_prompt(prompt: str, project_root: Path) -> SkillRoute | None:
     if DEV_SERVER_KEYWORDS.search(stripped):
         return _dev_server_route(stripped, skills)
 
+    if JOURNAL_PODCAST_KEYWORDS.search(stripped):
+        return _podcast_route(skills, "journal", "")
+
+    if PIVOT_PODCAST_KEYWORDS.search(stripped):
+        return _podcast_route(skills, "pivot", "")
+
+    if GENERIC_PODCAST_KEYWORDS.search(stripped):
+        return _podcast_route(skills, "journal", "")
+
     return None
 
 
@@ -129,6 +170,9 @@ def _route_slash(alias: str, args_text: str, skills: Path) -> SkillRoute | None:
         return _process_guardian_route(skills)
     if skill_id == "dev-server":
         return _dev_server_route(args_text, skills)
+    if skill_id == "podcast-summary":
+        feed_id = SLASH_PODCAST_FEED.get(alias, "journal")
+        return _podcast_route(skills, feed_id, args_text)
     return None
 
 
@@ -183,6 +227,70 @@ def _process_guardian_route(skills: Path) -> SkillRoute:
     )
 
 
+def _parse_podcast_cli_args(args_text: str) -> list[str]:
+    text = args_text.strip()
+    if not text:
+        return ["--latest"]
+
+    args: list[str] = []
+    tokens = text.split()
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        lower = token.lower()
+        if lower in ("latest", "--latest"):
+            args.append("--latest")
+        elif lower in ("force", "--force"):
+            args.append("--force")
+        elif lower in ("skip-summary", "--skip-summary"):
+            args.append("--skip-summary")
+        elif lower in ("index", "--index"):
+            if i + 1 < len(tokens):
+                i += 1
+                args.extend(["--index", tokens[i]])
+        elif lower in ("source", "--source"):
+            if i + 1 < len(tokens):
+                i += 1
+                args.extend(["--source", tokens[i]])
+        elif lower == "podscripts":
+            args.extend(["--source", "podscripts"])
+        elif lower in ("whisper", "whisper-local"):
+            args.extend(["--source", "whisper-local"])
+        elif lower.isdigit() and not args:
+            args.extend(["--index", lower])
+        i += 1
+
+    if not args:
+        return ["--latest"]
+    if "--latest" not in args and "--index" not in args:
+        args.insert(0, "--latest")
+    return args
+
+
+def _podcast_route(
+    skills: Path, feed_id: str, args_text: str = ""
+) -> SkillRoute:
+    script = skills / "podcast-summary" / "process_episode.py"
+    cli_args = ["--feed", feed_id, *_parse_podcast_cli_args(args_text)]
+    label = PODCAST_FEED_LABELS.get(feed_id, feed_id)
+    status = f"背景處理 {label}…"
+    if "--force" in cli_args:
+        status = f"背景重新處理 {label}…"
+    hint = " ".join(cli_args)
+    return SkillRoute(
+        skill_id="podcast-summary",
+        label=f"{label} Podcast",
+        script=script,
+        args=cli_args,
+        status=status,
+        system_message=(
+            f"{label} 已加入背景佇列（Whisper 轉錄 + agy 摘要）。"
+            f"參數：{hint}"
+        ),
+        feed_id=feed_id,
+    )
+
+
 def _dev_server_route(prompt: str, skills: Path) -> SkillRoute:
     script = skills / "auto-developer" / "start_server.py"
     port = _extract_port(prompt)
@@ -221,6 +329,9 @@ def format_skill_help() -> str:
         "  /url <網址>      檢查網址連線",
         "  /guardian        掃描高 CPU 程序",
         "  /server [port]   啟動 FastAPI 開發伺服器",
+        "  /journal [選項]  The Journal. 摘要（背景）",
+        "  /pivot [選項]    Pivot 摘要（背景）",
+        "                   例：/pivot force | /pivot index 1 | /pivot podscripts",
         "也可用自然語言描述需求；未匹配時會交給 agy。",
     ]
     return "\n".join(lines)
