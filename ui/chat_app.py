@@ -32,14 +32,16 @@ from agy_output import (
 from background_jobs import BackgroundSummaryManager
 from pty_runner import PipeProcessRunner, PtyProcessRunner
 from report_pdf import ReportMeta, summary_paths_for_csv, write_summary_artifacts
+from skill_router import (
+    SkillRoute,
+    format_skill_help,
+    route_prompt,
+    skill_env,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STOCK_REPORT_SCRIPT = (
     PROJECT_ROOT / ".agents" / "skills" / "tw-stock-report" / "fetch_chip_report.py"
-)
-STOCK_KEYWORDS = re.compile(
-    r"台股|籌碼|chip\s*report|tw[- ]?stock|watchlist|更新.*報表|股票報表",
-    re.IGNORECASE,
 )
 REPORT_PATH_PATTERN = re.compile(r"輸出檔案:\s*(.+)")
 AGY_UI_TIMEOUT_MS = int(os.environ.get("AGY_UI_TIMEOUT_MS", "120000"))
@@ -55,10 +57,6 @@ def resolve_agy_bin() -> str:
     if not found:
         raise FileNotFoundError("找不到 agy 指令，請先安裝 Antigravity CLI 或設定 AGY_BIN")
     return found
-
-
-def should_run_stock_report(prompt: str) -> bool:
-    return bool(STOCK_KEYWORDS.search(prompt))
 
 
 def extract_report_path(script_output: str) -> Path | None:
@@ -142,6 +140,7 @@ class ChatWindow(QMainWindow):
         self._bg_manager = BackgroundSummaryManager(resolve_agy_bin, PROJECT_ROOT, self)
         self._agy_session_active = False
         self._run_mode = "idle"
+        self._active_skill_id = ""
         self._output_buffer = ""
         self._pending_user_prompt = ""
         self._stream_chunk_count = 0
@@ -170,9 +169,9 @@ class ChatWindow(QMainWindow):
         layout = QVBoxLayout(central)
 
         hint = QLabel(
-            "輸入問題後會呼叫 agy CLI（PTY 終端模式，自動核准權限）。"
+            "輸入問題或 slash 指令（/stock、/url、/guardian、/server）。"
             "台股籌碼會先抓取 CSV、顯示本機摘要並產生 baseline 報告；"
-            "agy 讀檔深度分析於背景執行，完成後覆寫為深度版 PDF/Markdown。"
+            "其他 skill 直接執行對應腳本；未匹配時交給 agy CLI。"
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #666; padding: 4px 0;")
@@ -196,7 +195,9 @@ class ChatWindow(QMainWindow):
 
         input_row = QHBoxLayout()
         self.prompt_input = QLineEdit()
-        self.prompt_input.setPlaceholderText("輸入問題，例如：幫我更新台股籌碼報表")
+        self.prompt_input.setPlaceholderText(
+            "輸入問題或 /stock、/url https://…、/guardian、/server"
+        )
         input_row.addWidget(self.prompt_input, stretch=1)
 
         self.send_button = QPushButton("送出")
@@ -213,7 +214,7 @@ class ChatWindow(QMainWindow):
         self._append_message("system", "歡迎使用 Antigravity Chat UI。")
         self._append_message(
             "system",
-            f"專案目錄：{PROJECT_ROOT}\nagy：{self._safe_agy_path()}",
+            f"專案目錄：{PROJECT_ROOT}\nagy：{self._safe_agy_path()}\n\n{format_skill_help()}",
         )
 
     def _safe_agy_path(self) -> str:
@@ -337,12 +338,17 @@ class ChatWindow(QMainWindow):
         self._append_message("user", prompt)
         self._pending_user_prompt = prompt
 
-        if should_run_stock_report(prompt):
-            self._start_stock_report()
-        else:
+        route = route_prompt(prompt, PROJECT_ROOT)
+        if route is None:
             self._start_agy(prompt)
+        elif route.skill_id == "stock-report":
+            self._start_stock_report(route)
+        elif not route.args and route.skill_id == "url-checker":
+            self._append_message("system", route.system_message)
+        else:
+            self._start_skill(route, prompt)
 
-    def _start_stock_report(self) -> None:
+    def _start_stock_report(self, route: SkillRoute | None = None) -> None:
         if not STOCK_REPORT_SCRIPT.exists():
             self._append_message("system", f"找不到腳本：{STOCK_REPORT_SCRIPT}")
             return
@@ -351,14 +357,33 @@ class ChatWindow(QMainWindow):
         args = [str(STOCK_REPORT_SCRIPT)]
         self._append_message(
             "system",
-            "偵測到台股籌碼需求：執行 tw-stock-report 抓取資料…",
+            (route.system_message if route else "偵測到台股籌碼需求：執行 tw-stock-report 抓取資料…"),
         )
         self._run_mode = "stock_script"
+        self._active_skill_id = "stock-report"
         self._output_buffer = ""
         self._reset_stream_state()
         self._show_live_panel(False)
         self._set_busy(True, "抓取籌碼資料…")
         self._script_runner.start(python_bin, args, PROJECT_ROOT)
+
+    def _start_skill(self, route: SkillRoute, prompt: str) -> None:
+        if not route.script.exists():
+            self._append_message("system", f"找不到腳本：{route.script}")
+            return
+
+        python_bin = sys.executable
+        args = [str(route.script), *route.args]
+        self._append_message("system", route.system_message)
+        self._run_mode = "skill_script"
+        self._active_skill_id = route.skill_id
+        self._output_buffer = ""
+        self._reset_stream_state()
+        show_live = route.skill_id == "dev-server"
+        self._show_live_panel(show_live)
+        self._set_busy(True, route.status)
+        env = skill_env(route, prompt)
+        self._script_runner.start(python_bin, args, PROJECT_ROOT, env=env)
 
     def _start_agy(self, prompt: str) -> None:
         try:
@@ -455,6 +480,29 @@ class ChatWindow(QMainWindow):
         if not self._foreground_busy() and not self._typewriter_timer.isActive():
             self.status_label.setText(self._idle_status())
         self._refresh_cancel_button()
+
+    def _handle_skill_script_finished(self, exit_code: int) -> None:
+        text = self._output_buffer.strip()
+        skill_id = self._active_skill_id
+        self._show_live_panel(False)
+
+        if exit_code != 0:
+            self._set_busy(False, f"結束（exit {exit_code}）")
+            self._append_message(
+                "system",
+                f"{skill_id} 執行失敗，exit code = {exit_code}",
+            )
+            if text:
+                self._append_message("assistant", text)
+        elif text:
+            self._append_message("assistant", text)
+            self._set_busy(False, "完成")
+        else:
+            self._append_message("assistant", "（執行完成，但沒有文字輸出）")
+            self._set_busy(False, "完成")
+
+        self._run_mode = "idle"
+        self._active_skill_id = ""
 
     def _handle_stock_script_finished(self, exit_code: int) -> None:
         text = self._output_buffer.strip()
@@ -569,6 +617,10 @@ class ChatWindow(QMainWindow):
             self._append_live_chunk(chunk)
             if size:
                 self.status_label.setText(f"執行中… 已接收 {size} 字元")
+        elif self._run_mode == "skill_script" and self._active_skill_id == "dev-server":
+            self._append_live_chunk(chunk)
+            if size:
+                self.status_label.setText(f"執行中… 已接收 {size} 字元")
         elif size:
             self.status_label.setText(f"執行中… 已接收 {size} 字元")
 
@@ -578,6 +630,10 @@ class ChatWindow(QMainWindow):
 
         if self._run_mode == "stock_script":
             self._handle_stock_script_finished(exit_code)
+            return
+
+        if self._run_mode == "skill_script":
+            self._handle_skill_script_finished(exit_code)
             return
 
         if self._is_agy_mode():

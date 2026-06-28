@@ -20,6 +20,12 @@ description: 抓取台股個股籌碼面資料（收盤價、三大法人、融�
 ## Setup
 
 ```bash
+uv sync --extra stock
+```
+
+或：
+
+```bash
 pip install -r .agents/skills/tw-stock-report/requirements.txt
 ```
 

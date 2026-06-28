@@ -6,7 +6,17 @@ description: 啟動 PyQt6 聊天介面，透過 agy CLI 自動核准權限執行
 # Skill: Antigravity Chat UI
 
 ## Description
-提供圖形化聊天視窗。一般問題呼叫 `agy` CLI（**PTY 終端模式**，行為接近直接在 terminal 執行）；台股籌碼採**策略 B（兩階段報告）**：
+提供圖形化聊天視窗，會依關鍵字或 slash 指令路由到各 skill；未匹配時呼叫 `agy` CLI（**PTY 終端模式**）。
+
+| 觸發方式 | Skill |
+|----------|-------|
+| `/stock` 或台股關鍵字 | tw-stock-report（兩階段報告） |
+| `/url <網址>` 或網址檢查關鍵字 | url-checker |
+| `/guardian` 或 CPU/程序關鍵字 | process-guardian |
+| `/server [port]` 或 FastAPI 關鍵字 | auto-developer |
+| 其他 | agy 通用 agent |
+
+台股籌碼採**策略 B（兩階段報告）**：
 
 1. **前景**：執行 `tw-stock-report` 產生 CSV，聊天區顯示本機摘要，並**立即**寫入 baseline `*_summary.md` / `*_summary.pdf`（版本 `baseline`）。
 2. **背景**：`agy` 讀取 CSV 深度分析，**完整報告必須輸出到 stdout**；完成後覆寫為深度版（`版本: deep`）。失敗時保留 baseline，並寫入 `reports/bg_agy_{job_id}.raw.log`。
@@ -14,6 +24,12 @@ description: 啟動 PyQt6 聊天介面，透過 agy CLI 自動核准權限執行
 agy 輸出會自動清理 ANSI 控制碼與「工作摘要」尾段。
 
 ## Setup
+
+```bash
+uv sync --extra ui
+```
+
+或：
 
 ```bash
 pip install -r ui/requirements.txt
@@ -25,6 +41,12 @@ pip install -r ui/requirements.txt
 
 ```bash
 python3 ui/chat_app.py
+```
+
+或使用專案入口：
+
+```bash
+uv run --extra ui python main.py chat
 ```
 
 ## Environment
