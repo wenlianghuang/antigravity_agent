@@ -318,6 +318,11 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_WATCHLIST,
         help="自訂 watchlist 路徑",
     )
+    parser.add_argument(
+        "--enrich-major",
+        action="store_true",
+        help="CSV 產出後從 Yahoo 股市補齊主力進出欄位（PoC）",
+    )
     return parser.parse_args()
 
 
@@ -355,6 +360,17 @@ def main() -> int:
             print(date_note)
         print(f"輸出檔案: {output_path.resolve()}")
         print(f"股票檔數: {len(rows)}")
+
+        if args.enrich_major:
+            skill_dir = Path(__file__).resolve().parent
+            if str(skill_dir) not in sys.path:
+                sys.path.insert(0, str(skill_dir))
+            from enrich_major_flow import enrich_csv
+
+            enrich_csv(output_path, stock_ids)
+            df = pd.read_csv(output_path, encoding="utf-8-sig")
+            print("已補齊 Yahoo 主力進出欄位")
+
         print(df.to_string(index=False))
         return 0
     except Exception as exc:

@@ -52,6 +52,38 @@ python3 .agents/skills/tw-stock-report/fetch_chip_report.py \
   --output reports/my_chip.csv
 ```
 
+### 三階段流程（PoC：主力進出）
+
+1. **Stage 1**：FinMind API → `tw_chip_{date}.csv`
+2. **Stage 2**：Yahoo 股市 SSR（`broker-trading` 頁內嵌 JSON）補齊主力欄位
+3. **Stage 3**：agy 讀取補完後的 CSV 做深度分析（chat UI 背景執行）
+
+PoC 範例（單檔 2409）：
+
+```bash
+python3 .agents/skills/tw-stock-report/fetch_chip_report.py \
+  --stocks 2409 \
+  --enrich-major
+
+# 或對既有 CSV 單獨補主力欄位
+python3 .agents/skills/tw-stock-report/enrich_major_flow.py \
+  --csv reports/tw_chip_2026-06-26.csv \
+  --stocks 2409
+```
+
+`--enrich-major` 會追加欄位：
+
+| 欄位 | 說明 |
+|------|------|
+| 主力買賣超_張 | 買超前15 − 賣超前15 |
+| 主力買超_張 / 主力賣超_張 | 分項 |
+| 主力佔成交量_% | 主力買賣超佔當日成交量 |
+| 主力_資料日期 | Yahoo 資料日期（須與 CSV 日期一致） |
+| 主力_擷取狀態 | `ok` / `validation_failed` / `date_mismatch` 等 |
+| 主力_外資驗證 | 與 Yahoo 法人頁外資買賣超交叉驗證 |
+
+chat UI 的 `/stock` 已預設帶 `--enrich-major`。
+
 ## Output
 - 預設輸出：`./reports/tw_chip_{日期}.csv`（UTF-8 BOM，Excel 可直接開啟）
 - 一行一檔股票
@@ -64,7 +96,8 @@ python3 .agents/skills/tw-stock-report/fetch_chip_report.py \
 |------|------|
 | 資料源 | FinMind REST API |
 | 單位 | 股數欄位換算為張（÷1000，四捨五入）；融資融券餘額本身即為張 |
-| 更新時間 | 股價 ~17:30；法人/融資券 ~21:00；當沖 ~21:30 |
+| 更新時間 | 股價 ~17:30；法人/融資券 ~21:00；當沖 ~21:30；**主力進出（Yahoo 分點）~21:30** |
+| 主力日期 | 盤後若 FinMind 交易日已進今日但 Yahoo 主力仍停在上個交易日，enrich 會標 `date_mismatch` 並留空主力欄位 |
 | 非交易日 | 週末或國定假日會自動改用最近一個台股交易日（含未指定 `--date` 或指定到假日） |
 
 ## Validation
