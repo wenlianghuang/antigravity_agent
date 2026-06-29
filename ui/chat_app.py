@@ -96,9 +96,9 @@ def build_deep_summary_prompt(user_prompt: str, csv_path: Path) -> str:
         f"CSV 路徑：{csv_path}\n\n"
         "報告須包含：\n"
         "1. 每檔股票：收盤價與漲跌、三大法人買賣超方向與解讀、融資融券變化、當沖佔比\n"
-        "   若 CSV 含主力進出欄位且「主力_擷取狀態」為 ok / ok_no_foreign_check，"
-        "須一併解讀主力買賣超、主力買超/賣超與佔成交量；"
-        "若狀態非成功，明確註明主力資料不可用、勿臆測\n"
+        "   若 CSV 含主力進出欄位且「主力_擷取狀態」為 ok，"
+        "須一併解讀主力買賣超與佔成交量；"
+        "若狀態非 ok，明確註明主力資料不可用、勿臆測\n"
         "2. 跨股票對照（法人態度差異、當沖活躍度比較）\n"
         "3. 籌碼面風險與短線觀察（客觀描述，勿給明確買賣建議）\n"
         "4. CSV 檔案路徑\n\n"
@@ -141,13 +141,10 @@ def build_local_stock_summary(csv_path: Path, csv_text: str) -> str:
             f"  信用：融資增減 {margin_delta} 張、融券增減 {short_delta} 張"
         )
         lines.append(f"  當沖佔成交量 {day_ratio}%")
-        if major_status in {"ok", "ok_no_foreign_check"} and major_net not in ("", None):
-            major_buy = row.get("主力買超_張", "")
-            major_sell = row.get("主力賣超_張", "")
+        if major_status == "ok" and major_net not in ("", None):
             major_rate = row.get("主力佔成交量_%", "")
             lines.append(
-                f"  主力：買賣超 {major_net} 張（買超 {major_buy}、賣超 {major_sell}），"
-                f"佔成交量 {major_rate}%"
+                f"  主力：買賣超 {major_net} 張，佔成交量 {major_rate}%"
             )
         elif major_status:
             lines.append(f"  主力：不可用（{major_status}）")
@@ -415,7 +412,9 @@ class ChatWindow(QMainWindow):
             return
 
         python_bin = sys.executable
-        args = [str(STOCK_REPORT_SCRIPT), "--enrich-major"]
+        args = [str(STOCK_REPORT_SCRIPT)]
+        if route and route.args:
+            args.extend(route.args)
         self._append_message(
             "system",
             (route.system_message if route else "偵測到台股籌碼需求：執行 tw-stock-report 抓取資料…"),

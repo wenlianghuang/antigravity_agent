@@ -12,6 +12,15 @@ uv run --extra ui --extra podcast --extra tech python main.py chat
 / stock
 幫我更新台股籌碼報表
 
+/ stock 2409
+只看友達（2409）的最新交易日籌碼（含主力買賣超與佔成交量）
+
+/ stock 2409 2026-06-26
+指定日期（若非交易日會自動改用最近交易日）
+
+/ stock 2409 2026-06-26 skip-major
+略過 Yahoo 主力（只抓 FinMind 欄位）
+
 / url https://example.com
 檢查網址 https://google.com 是否正常
 

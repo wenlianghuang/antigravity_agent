@@ -8,6 +8,8 @@ from pathlib import Path
 
 URL_PATTERN = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
 SLASH_COMMAND_PATTERN = re.compile(r"^/([a-z][\w-]*)(?:\s+(.*))?$", re.IGNORECASE)
+DATE_PATTERN = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+STOCK_ID_PATTERN = re.compile(r"\b(\d{4,5})\b")
 
 STOCK_KEYWORDS = re.compile(
     r"台股|籌碼|chip\s*report|tw[- ]?stock|watchlist|更新.*報表|股票報表",
@@ -119,6 +121,40 @@ def should_run_stock_report(prompt: str) -> bool:
     return bool(STOCK_KEYWORDS.search(prompt))
 
 
+def _parse_stock_report_args(args_text: str) -> list[str]:
+    text = (args_text or "").strip()
+    if not text:
+        return []
+
+    args: list[str] = []
+
+    # date
+    date_match = DATE_PATTERN.search(text)
+    if date_match:
+        date_str = date_match.group(1)
+        args.extend(["--date", date_str])
+        # remove date token to avoid accidentally treating "2026" as stock id
+        text = text.replace(date_str, " ")
+
+    # stocks: accept "2409" "2409 2330" "2409,2330"
+    normalized = re.sub(r"[，、;]+", ",", text)
+    stock_ids = STOCK_ID_PATTERN.findall(normalized)
+    if stock_ids:
+        # de-dup while preserving order
+        seen: set[str] = set()
+        unique = []
+        for sid in stock_ids:
+            if sid not in seen:
+                unique.append(sid)
+                seen.add(sid)
+        args.extend(["--stocks", ",".join(unique)])
+
+    if "skip-major" in text or "skip_major" in text or "略過主力" in text:
+        args.append("--skip-major")
+
+    return args
+
+
 def route_prompt(prompt: str, project_root: Path) -> SkillRoute | None:
     """Return a skill route for *prompt*, or None to fall back to agy."""
     stripped = prompt.strip()
@@ -164,7 +200,7 @@ def route_prompt(prompt: str, project_root: Path) -> SkillRoute | None:
 def _route_slash(alias: str, args_text: str, skills: Path) -> SkillRoute | None:
     skill_id = SLASH_ALIASES.get(alias)
     if skill_id == "stock-report":
-        return _stock_route(skills)
+        return _stock_route(skills, args_text)
     if skill_id == "url-checker":
         url = _extract_url(args_text) or args_text.strip()
         if not url:
@@ -189,15 +225,17 @@ def _route_slash(alias: str, args_text: str, skills: Path) -> SkillRoute | None:
     return None
 
 
-def _stock_route(skills: Path) -> SkillRoute:
+def _stock_route(skills: Path, args_text: str = "") -> SkillRoute:
     script = skills / "tw-stock-report" / "fetch_chip_report.py"
+    args = _parse_stock_report_args(args_text)
+    suffix = f"（{args_text}）" if args_text.strip() else ""
     return SkillRoute(
         skill_id="stock-report",
         label="台股籌碼報表",
         script=script,
-        args=[],
+        args=args,
         status="抓取籌碼資料…",
-        system_message="偵測到台股籌碼需求：執行 tw-stock-report 抓取資料…",
+        system_message=f"偵測到台股籌碼需求：執行 tw-stock-report 抓取資料…{suffix}",
     )
 
 

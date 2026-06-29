@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Fetch Taiwan stock chip / flow data from FinMind and export a summary table."""
+"""Fetch Taiwan stock chip / flow data from FinMind + Yahoo 主力進出, export CSV."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from datetime import datetime, timedelta
@@ -14,6 +15,11 @@ import pandas as pd
 import requests
 
 FINMIND_DATA_URL = "https://api.finmindtrade.com/api/v4/data"
+YAHOO_BROKER_URL = "https://tw.stock.yahoo.com/quote/{symbol}.TW/broker-trading"
+YAHOO_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
 DEFAULT_WATCHLIST = Path(__file__).with_name("watchlist.txt")
 SHARES_PER_LOT = 1000
 
@@ -173,6 +179,110 @@ def calc_foreign_net(row: dict[str, Any]) -> int:
     return buy - sell
 
 
+class YahooMajorFlowClient:
+    def __init__(self) -> None:
+        self.session = requests.Session()
+        self.session.headers["User-Agent"] = YAHOO_USER_AGENT
+
+    def fetch_broker_html(self, stock_id: str) -> str:
+        response = self.session.get(
+            YAHOO_BROKER_URL.format(symbol=stock_id),
+            timeout=60,
+        )
+        response.raise_for_status()
+        return response.text
+
+
+def _extract_json_object(html: str, marker: str) -> dict[str, Any]:
+    idx = html.find(marker)
+    if idx < 0:
+        raise ValueError(f"找不到 {marker!r}")
+
+    start = idx + len(marker)
+    if start >= len(html) or html[start] != "{":
+        raise ValueError(f"{marker!r} 後方不是 JSON 物件")
+
+    depth = 0
+    in_string = False
+    escape = False
+    end = start
+    for pos in range(start, len(html)):
+        ch = html[pos]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = pos + 1
+                break
+
+    if depth != 0:
+        raise ValueError(f"無法解析 {marker!r} 的 JSON 物件")
+
+    return json.loads(html[start:end])
+
+
+def parse_yahoo_major_flow(html: str) -> tuple[str, int, float]:
+    payload = _extract_json_object(html, '"brokerTrades":{"data":')
+    trade_date = str(payload["date"]).split("T", 1)[0]
+    net_lots = int(payload["totalDifferenceVolK"])
+    volume_rate_pct = round(float(payload["tradeVolumeRate"]) * 100, 2)
+    return trade_date, net_lots, volume_rate_pct
+
+
+def attach_major_flow(
+    row: dict[str, Any],
+    yahoo: YahooMajorFlowClient,
+) -> dict[str, Any]:
+    stock_id = str(row["代碼"])
+    csv_date = str(row.get("日期", "")).strip()
+    row["主力買賣超_張"] = ""
+    row["主力佔成交量_%"] = ""
+    row["主力_擷取狀態"] = ""
+
+    try:
+        yahoo_date, net_lots, volume_rate_pct = parse_yahoo_major_flow(
+            yahoo.fetch_broker_html(stock_id)
+        )
+    except Exception as exc:
+        row["主力_擷取狀態"] = f"fetch_failed:{exc}"
+        print(f"ERROR: {stock_id} 主力進出擷取失敗：{exc}", file=sys.stderr)
+        return row
+
+    if yahoo_date != csv_date:
+        row["主力_擷取狀態"] = f"date_mismatch(csv={csv_date},yahoo={yahoo_date})"
+        print(
+            f"{stock_id}: 主力日期不符（CSV {csv_date} / Yahoo {yahoo_date}），欄位留空",
+            file=sys.stderr,
+        )
+        print(
+            f"提示：主力分點通常於盤後 ~21:30 更新；"
+            f"可改以 --date {yahoo_date} 重跑。",
+            file=sys.stderr,
+        )
+        return row
+
+    row["主力買賣超_張"] = net_lots
+    row["主力佔成交量_%"] = volume_rate_pct
+    row["主力_擷取狀態"] = "ok"
+    print(
+        f"{stock_id}: 主力買賣超 {net_lots} 張，佔成交量 {volume_rate_pct}%",
+        file=sys.stderr,
+    )
+    return row
+
+
 def build_stock_row(
     client: FinMindClient,
     stock_id: str,
@@ -319,9 +429,9 @@ def parse_args() -> argparse.Namespace:
         help="自訂 watchlist 路徑",
     )
     parser.add_argument(
-        "--enrich-major",
+        "--skip-major",
         action="store_true",
-        help="CSV 產出後從 Yahoo 股市補齊主力進出欄位（PoC）",
+        help="略過 Yahoo 主力進出（僅 FinMind 欄位）",
     )
     return parser.parse_args()
 
@@ -338,17 +448,20 @@ def main() -> int:
             datetime.strptime(trade_date, "%Y-%m-%d").date() - timedelta(days=10)
         ).isoformat()
         stock_names = load_stock_names(client)
+        yahoo = None if args.skip_major else YahooMajorFlowClient()
 
-        rows = [
-            build_stock_row(
+        rows: list[dict[str, Any]] = []
+        for stock_id in stock_ids:
+            row = build_stock_row(
                 client,
                 stock_id,
                 stock_names.get(stock_id, ""),
                 trade_date,
                 lookback_start,
             )
-            for stock_id in stock_ids
-        ]
+            if yahoo is not None:
+                row = attach_major_flow(row, yahoo)
+            rows.append(row)
 
         df = pd.DataFrame(rows)
         output_path = Path(args.output) if args.output else default_output_path(trade_date)
@@ -360,17 +473,6 @@ def main() -> int:
             print(date_note)
         print(f"輸出檔案: {output_path.resolve()}")
         print(f"股票檔數: {len(rows)}")
-
-        if args.enrich_major:
-            skill_dir = Path(__file__).resolve().parent
-            if str(skill_dir) not in sys.path:
-                sys.path.insert(0, str(skill_dir))
-            from enrich_major_flow import enrich_csv
-
-            enrich_csv(output_path, stock_ids)
-            df = pd.read_csv(output_path, encoding="utf-8-sig")
-            print("已補齊 Yahoo 主力進出欄位")
-
         print(df.to_string(index=False))
         return 0
     except Exception as exc:
