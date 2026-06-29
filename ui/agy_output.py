@@ -83,3 +83,56 @@ def write_bg_agy_raw_log(log_dir: Path, job_id: str, raw: str) -> Path:
     log_path = log_dir / f"bg_agy_{job_id}.raw.log"
     log_path.write_text(raw, encoding="utf-8")
     return log_path
+
+
+CHAT_DISPLAY_MAX_CHARS = 500
+
+ARTIFACT_PATH_RE = re.compile(
+    r"(?:Markdown|PDF|摘要|報告|輸出(?:檔案)?)[：:]\s*(?P<path>\S+\.(?:md|pdf))",
+    re.IGNORECASE,
+)
+BARE_REPORT_PATH_RE = re.compile(
+    r"(?P<path>(?:reports/)?\S+/(?:\S+/)*\S+_(?:summary|report)\.(?:md|pdf))",
+    re.IGNORECASE,
+)
+
+
+def extract_artifact_paths(text: str) -> list[Path]:
+    """Find report file paths mentioned in agent output."""
+    seen: set[str] = set()
+    paths: list[Path] = []
+    for pattern in (
+        ARTIFACT_PATH_RE,
+        BARE_REPORT_PATH_RE,
+        re.compile(r"(?P<path>\S+\.(?:md|pdf))"),
+    ):
+        for match in pattern.finditer(text):
+            raw = match.group("path").strip().strip("`'\"")
+            if raw in seen:
+                continue
+            seen.add(raw)
+            path = Path(raw)
+            if path.exists():
+                paths.append(path)
+    return paths
+
+
+def brief_chat_text(text: str, *, max_chars: int = CHAT_DISPLAY_MAX_CHARS) -> str:
+    """Truncate long agent output for chat; keep short replies intact."""
+    stripped = text.strip()
+    if len(stripped) <= max_chars:
+        return stripped
+
+    cut = stripped[:max_chars]
+    for boundary in ("\n\n", "\n", "。"):
+        idx = cut.rfind(boundary)
+        if idx > max_chars // 2:
+            cut = cut[: idx + len(boundary)]
+            break
+
+    suffix = "…（內容已省略，請查閱 Markdown 或 PDF 檔案。）"
+    artifact_paths = extract_artifact_paths(stripped)
+    if artifact_paths:
+        path_lines = "\n".join(f"- {path}" for path in artifact_paths[:3])
+        suffix = f"…（完整內容請查閱檔案）\n\n{path_lines}"
+    return cut.rstrip() + "\n\n" + suffix

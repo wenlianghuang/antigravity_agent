@@ -48,6 +48,63 @@ def read_summary_body(md_path: Path) -> str:
     return text.strip()
 
 
+def read_summary_header(md_path: Path) -> str:
+    """Return YAML-like metadata block before the first ``---``."""
+    text = md_path.read_text(encoding="utf-8")
+    if "---" not in text:
+        return ""
+    return text.split("---", 1)[0].strip()
+
+
+def _metadata_field(header: str, field: str) -> str:
+    match = re.search(rf"\*\*{re.escape(field)}：\*\*\s*(.+)", header)
+    return match.group(1).strip() if match else ""
+
+
+def _first_summary_paragraph(body: str) -> str:
+    section_match = re.search(
+        r"##\s*本集概要\s*\n+(.*?)(?:\n##|\Z)",
+        body,
+        re.DOTALL,
+    )
+    if section_match:
+        block = section_match.group(1).strip()
+        for line in block.splitlines():
+            cleaned = line.strip()
+            if cleaned and not cleaned.startswith("#"):
+                return cleaned
+    for line in body.splitlines():
+        cleaned = line.strip()
+        if not cleaned or cleaned.startswith("#") or cleaned.startswith("**"):
+            continue
+        if cleaned.startswith("-") or cleaned.startswith("*"):
+            continue
+        return cleaned
+    return ""
+
+
+def extract_summary_teaser(md_path: Path, *, max_chars: int = 400) -> str:
+    """Build a short chat preview: title + first summary paragraph."""
+    header = read_summary_header(md_path)
+    title = _metadata_field(header, "標題")
+    body = read_summary_body(md_path)
+    paragraph = _first_summary_paragraph(body)
+
+    parts: list[str] = []
+    if title:
+        parts.append(title)
+    if paragraph:
+        if len(paragraph) > max_chars:
+            paragraph = paragraph[: max_chars - 1].rstrip() + "…"
+        parts.append(paragraph)
+    if parts:
+        return "\n\n".join(parts)
+    snippet = body[:max_chars].rstrip()
+    if len(body) > max_chars:
+        snippet += "…"
+    return snippet or md_path.name
+
+
 def podcast_progress_status(chunk: str, *, current: str) -> str:
     if "PROGRESS:" in chunk:
         for line in chunk.splitlines():

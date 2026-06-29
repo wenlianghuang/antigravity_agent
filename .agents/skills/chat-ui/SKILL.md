@@ -16,25 +16,36 @@ description: 啟動 PyQt6 聊天介面，透過 agy CLI 自動核准權限執行
 | `/server [port]` 或 FastAPI 關鍵字 | auto-developer |
 | `/journal [選項]` 或 The Journal 關鍵字 | podcast-summary（feed: journal） |
 | `/pivot [選項]` 或 Pivot 關鍵字 | podcast-summary（feed: pivot） |
+| `/tech [選項]` 或美股科技／那斯達克關鍵字 | us-tech-news（RSS → agy 市場日報） |
 | 其他 | agy 通用 agent |
 
 ## Setup
 
 ```bash
-uv sync --extra ui --extra podcast
+uv sync --extra ui --extra podcast --extra tech
 ```
 
 ## Command
 
 ```bash
-uv run --extra ui --extra podcast python main.py chat
+uv run --extra ui --extra podcast --extra tech python main.py chat
 ```
 
 ## Output（Podcast）
 - 背景執行 `podcast-summary/process_episode.py`
 - Journal → `reports/journal/`；Pivot → `reports/pivot/`
-- 完成後聊天區顯示摘要正文；「開啟 Podcast PDF」按鈕
+- 完成後聊天區顯示**簡短預覽**（標題 + 概要）與檔案路徑；「開啟 Podcast PDF」按鈕
 - 支援 `/journal force`、`/pivot index 1`、`/pivot podscripts` 等
 
+## Output（美股科技）
+- 背景執行 `us-tech-news/process_report.py`
+- 輸出 → `reports/us-tech/`
+- 完成後顯示簡短預覽與檔案路徑；「開啟 Podcast PDF」按鈕（共用）
+- 支援 `/tech force`、`/tech hours 72`
+
+## Output（通用 agy）
+- 短回覆（≤500 字）完整顯示於聊天區
+- 長回覆自動截斷，並提示查閱 Markdown / PDF 檔案（若輸出中有路徑）
+
 ## Validation
-- 視窗可開啟；`/journal`、`/pivot` 可背景執行並顯示摘要
+- 視窗可開啟；`/journal`、`/pivot` 可背景執行並顯示簡短預覽與檔案路徑

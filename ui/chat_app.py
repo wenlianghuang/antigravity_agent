@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 
 from agy_output import (
     agy_output_usable,
+    brief_chat_text,
     clean_agy_output,
     output_lengths,
     write_bg_agy_raw_log,
@@ -33,9 +34,14 @@ from background_jobs import BackgroundSummaryManager
 from podcast_jobs import BackgroundPodcastManager
 from podcast_output import (
     extract_podcast_artifacts,
+    extract_summary_teaser,
     open_local_file,
     podcast_progress_status,
-    read_summary_body,
+)
+from tech_output import (
+    extract_summary_teaser as extract_tech_teaser,
+    extract_tech_artifacts,
+    tech_progress_status,
 )
 from pty_runner import PipeProcessRunner, PtyProcessRunner
 from report_pdf import ReportMeta, summary_paths_for_csv, write_summary_artifacts
@@ -52,6 +58,9 @@ STOCK_REPORT_SCRIPT = (
 )
 PODCAST_SUMMARY_SCRIPT = (
     PROJECT_ROOT / ".agents" / "skills" / "podcast-summary" / "process_episode.py"
+)
+US_TECH_NEWS_SCRIPT = (
+    PROJECT_ROOT / ".agents" / "skills" / "us-tech-news" / "process_report.py"
 )
 REPORT_PATH_PATTERN = re.compile(r"輸出檔案:\s*(.+)")
 AGY_UI_TIMEOUT_MS = int(os.environ.get("AGY_UI_TIMEOUT_MS", "120000"))
@@ -185,7 +194,7 @@ class ChatWindow(QMainWindow):
         hint = QLabel(
             "輸入問題或 slash 指令（/stock、/url、/guardian、/server、/journal、/pivot）。"
             "台股籌碼會先抓取 CSV、顯示本機摘要並產生 baseline 報告；"
-            "Journal / Pivot 於背景執行（Whisper + 摘要），完成後顯示正文與 PDF；"
+            "Journal / Pivot 於背景執行（Whisper + 摘要），完成後顯示簡短預覽與 PDF 連結；"
             "其他 skill 直接執行對應腳本；未匹配時交給 agy CLI。"
         )
         hint.setWordWrap(True)
@@ -378,6 +387,8 @@ class ChatWindow(QMainWindow):
             self._start_stock_report(route)
         elif route.skill_id == "podcast-summary":
             self._start_podcast_summary(route)
+        elif route.skill_id == "us-tech-news":
+            self._start_tech_news(route)
         elif not route.args and route.skill_id == "url-checker":
             self._append_message("system", route.system_message)
         else:
@@ -426,6 +437,36 @@ class ChatWindow(QMainWindow):
         self._append_message(
             "system",
             "處理中：RSS → 本機 Whisper 轉錄 → agy 繁中摘要 → PDF。"
+            "你可以繼續輸入其他問題；進度顯示於下方即時面板。",
+        )
+        self._show_live_panel(True)
+        self._set_live_panel_text("")
+        self.status_label.setText(route.status)
+        self._refresh_cancel_button()
+
+    def _start_tech_news(self, route: SkillRoute) -> None:
+        if not US_TECH_NEWS_SCRIPT.exists():
+            self._append_message("system", f"找不到腳本：{US_TECH_NEWS_SCRIPT}")
+            return
+
+        job_id = BackgroundPodcastManager.make_job_id("tech")
+        started = self._podcast_bg_manager.start_job(
+            job_id,
+            "tech",
+            US_TECH_NEWS_SCRIPT,
+            route.args,
+        )
+        if not started:
+            self._append_message("system", "無法啟動美股科技市場日報背景任務。")
+            return
+
+        self._active_podcast_job_id = job_id
+        self._active_podcast_feed_id = "tech"
+        self._podcast_status = route.status
+        self._append_message("system", route.system_message)
+        self._append_message(
+            "system",
+            "處理中：RSS 抓取 → 指數快照 → agy 繁中市場日報 → PDF。"
             "你可以繼續輸入其他問題；進度顯示於下方即時面板。",
         )
         self._show_live_panel(True)
@@ -558,9 +599,14 @@ class ChatWindow(QMainWindow):
         if job_id != self._active_podcast_job_id:
             return
         self._append_live_chunk(chunk)
-        self._podcast_status = podcast_progress_status(
-            chunk, current=self._podcast_status
-        )
+        if self._active_podcast_feed_id == "tech":
+            self._podcast_status = tech_progress_status(
+                chunk, current=self._podcast_status
+            )
+        else:
+            self._podcast_status = podcast_progress_status(
+                chunk, current=self._podcast_status
+            )
         self.status_label.setText(self._podcast_status)
 
     def _on_podcast_job_finished(
@@ -577,25 +623,58 @@ class ChatWindow(QMainWindow):
             self._show_live_panel(False)
 
         feed_label = feed_id or "podcast"
+        if feed_id == "tech":
+            feed_label = "美股科技市場日報"
         if exit_code != 0:
+            task_name = "Podcast" if feed_id != "tech" else "美股科技市場日報"
             self._append_message(
                 "system",
-                f"Podcast 背景任務失敗（{feed_label}，{job_id}，exit {exit_code}，"
+                f"{task_name} 背景任務失敗（{feed_label}，{job_id}，exit {exit_code}，"
                 f"耗時 {duration_sec:.1f} 秒）。",
             )
             if output:
                 tail = output[-2000:] if len(output) > 2000 else output
                 self._append_message("assistant", tail)
+        elif feed_id == "tech":
+            artifacts = extract_tech_artifacts(output)
+            if artifacts.summary_md and artifacts.summary_md.exists():
+                teaser = extract_tech_teaser(artifacts.summary_md)
+                lines = [
+                    f"美股科技市場日報已完成（耗時 {duration_sec:.1f} 秒）。",
+                    "完整報告請查閱以下檔案：",
+                ]
+                if artifacts.raw_txt:
+                    lines.append(f"原始資料：{artifacts.raw_txt}")
+                lines.append(f"Markdown：{artifacts.summary_md}")
+                if artifacts.summary_pdf:
+                    lines.append(f"PDF：{artifacts.summary_pdf}")
+                    self._set_latest_podcast_pdf(artifacts.summary_pdf)
+                    pdf_uri = artifacts.summary_pdf.resolve().as_uri()
+                    lines.append(f"PDF 連結：{pdf_uri}")
+                else:
+                    self._set_latest_podcast_pdf(None)
+                    lines.append("PDF：未產生（請確認 fpdf2 與中文字型）")
+                self._append_message("system", "\n".join(lines))
+                if teaser:
+                    self._append_message("assistant", teaser)
+            elif artifacts.raw_txt:
+                self._append_message(
+                    "system",
+                    f"原始新聞資料已抓取（耗時 {duration_sec:.1f} 秒）。\n"
+                    f"原始資料：{artifacts.raw_txt}",
+                )
+            elif output:
+                self._append_message("assistant", brief_chat_text(output))
+            else:
+                self._append_message("system", "市場日報任務完成，但找不到輸出檔案。")
         else:
             artifacts = extract_podcast_artifacts(output)
             if artifacts.summary_md and artifacts.summary_md.exists():
-                summary_body = read_summary_body(artifacts.summary_md)
-                self._append_message(
-                    "system",
+                teaser = extract_summary_teaser(artifacts.summary_md)
+                lines = [
                     f"{feed_label} 摘要已完成（耗時 {duration_sec:.1f} 秒）。",
-                )
-                self._append_message("assistant", summary_body)
-                lines = []
+                    "完整報告請查閱以下檔案：",
+                ]
                 if artifacts.transcript:
                     lines.append(f"逐字稿：{artifacts.transcript}")
                 lines.append(f"Markdown：{artifacts.summary_md}")
@@ -608,6 +687,8 @@ class ChatWindow(QMainWindow):
                     self._set_latest_podcast_pdf(None)
                     lines.append("PDF：未產生（請確認 fpdf2 與中文字型）")
                 self._append_message("system", "\n".join(lines))
+                if teaser:
+                    self._append_message("assistant", teaser)
             elif artifacts.transcript:
                 self._append_message(
                     "system",
@@ -615,7 +696,7 @@ class ChatWindow(QMainWindow):
                     f"逐字稿：{artifacts.transcript}",
                 )
             elif output:
-                self._append_message("assistant", output)
+                self._append_message("assistant", brief_chat_text(output))
             else:
                 self._append_message("system", "Podcast 任務完成，但找不到輸出檔案。")
 
@@ -726,13 +807,18 @@ class ChatWindow(QMainWindow):
             if on_complete:
                 on_complete(self._typewriter_full_text)
 
+    def _chat_text_from_agy(self, text: str) -> str:
+        return brief_chat_text(clean_agy_output(text))
+
     def _present_agy_response(self, text: str, *, exit_code: int) -> None:
         self._stop_agy_timeout()
 
         if exit_code == 0 and text:
-            text = clean_agy_output(text)
+            display_text = self._chat_text_from_agy(text)
             use_typewriter = (
-                self._stream_chunk_count <= 1 and not self._stream_had_live_output
+                self._stream_chunk_count <= 1
+                and not self._stream_had_live_output
+                and len(display_text) <= 500
             )
             if use_typewriter:
                 def _done(final_text: str) -> None:
@@ -740,17 +826,17 @@ class ChatWindow(QMainWindow):
                     self._finalize_assistant_message(final_text, used_typewriter=True)
                     self._run_mode = "idle"
 
-                self._start_typewriter(text, _done)
+                self._start_typewriter(display_text, _done)
                 return
 
             self._agy_session_active = True
-            self._finalize_assistant_message(text, used_typewriter=False)
+            self._finalize_assistant_message(display_text, used_typewriter=False)
         elif self._cancel_requested:
             self._show_live_panel(False)
             self._set_busy(False, "已取消")
             self._append_message("system", "已取消執行。")
             if text:
-                self._append_message("assistant", text)
+                self._append_message("assistant", brief_chat_text(text))
         elif exit_code == 0:
             self._show_live_panel(False)
             self._append_message("assistant", "（執行完成，但沒有文字輸出）")
@@ -760,7 +846,7 @@ class ChatWindow(QMainWindow):
             self._set_busy(False, f"結束（exit {exit_code}）")
             self._append_message("system", f"agy 執行失敗，exit code = {exit_code}")
             if text:
-                self._append_message("assistant", text)
+                self._append_message("assistant", brief_chat_text(text))
 
         self._run_mode = "idle"
 
@@ -793,8 +879,6 @@ class ChatWindow(QMainWindow):
 
         if self._is_agy_mode():
             text = clean_agy_output(self._output_buffer.strip())
-            if self._stream_had_live_output and text and exit_code == 0:
-                self.live_panel.setPlainText(text)
             self._present_agy_response(text, exit_code=exit_code)
             return
 

@@ -1,8 +1,8 @@
 # 啟動 Chat UI
 
 ```bash
-uv sync --extra ui --extra podcast
-uv run --extra ui --extra podcast python main.py chat
+uv sync --extra ui --extra podcast --extra tech
+uv run --extra ui --extra podcast --extra tech python main.py chat
 ```
 
 ---
@@ -36,6 +36,12 @@ Pivot 繁中摘要（背景執行）
 / pivot podscripts
 Pivot 改用 Podscripts 逐字稿，跳過 Whisper
 
+/ tech
+美股科技市場日報（背景：RSS → agy → PDF）
+
+/ tech force
+強制重新產生今日市場日報
+
 ---
 
 # CLI（不加 Chat UI）
@@ -49,6 +55,12 @@ uv run --extra podcast python main.py podcast --feed journal --latest
 
 # Pivot 最新一集
 uv run --extra podcast python main.py podcast --feed pivot --latest
+
+# 美股科技市場日報
+uv run --extra tech python main.py tech-news
+
+# 強制重跑
+uv run --extra tech python main.py tech-news -- --force
 ```
 
-輸出目錄：`reports/journal/`、`reports/pivot/`（摘要含統一 `feed_id` metadata，供日後週報融合）
+輸出目錄：`reports/journal/`、`reports/pivot/`（摘要含統一 `feed_id` metadata，供日後週報融合）；`reports/us-tech/`（美股科技日報）

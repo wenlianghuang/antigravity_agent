@@ -34,6 +34,11 @@ PIVOT_PODCAST_KEYWORDS = re.compile(
     r"\bpivot\b|kara swisher|scott galloway|pivot[- ]?podcast",
     re.IGNORECASE,
 )
+US_TECH_NEWS_KEYWORDS = re.compile(
+    r"美股科技|那斯達克|nasdaq|費城半導體|sox|半導體.*新聞|"
+    r"科技.*新聞.*日報|tech.*news.*report|us[- ]?tech",
+    re.IGNORECASE,
+)
 GENERIC_PODCAST_KEYWORDS = re.compile(
     r"podcast.*摘要|podcast.*总结|podcast.*總結",
     re.IGNORECASE,
@@ -62,6 +67,9 @@ SLASH_ALIASES: dict[str, str] = {
     "pivot": "podcast-summary",
     "pivot-podcast": "podcast-summary",
     "podcast": "podcast-summary",
+    "tech": "us-tech-news",
+    "tech-news": "us-tech-news",
+    "us-tech": "us-tech-news",
 }
 
 SLASH_PODCAST_FEED: dict[str, str] = {
@@ -144,6 +152,9 @@ def route_prompt(prompt: str, project_root: Path) -> SkillRoute | None:
     if PIVOT_PODCAST_KEYWORDS.search(stripped):
         return _podcast_route(skills, "pivot", "")
 
+    if US_TECH_NEWS_KEYWORDS.search(stripped):
+        return _tech_news_route(skills, "")
+
     if GENERIC_PODCAST_KEYWORDS.search(stripped):
         return _podcast_route(skills, "journal", "")
 
@@ -173,6 +184,8 @@ def _route_slash(alias: str, args_text: str, skills: Path) -> SkillRoute | None:
     if skill_id == "podcast-summary":
         feed_id = SLASH_PODCAST_FEED.get(alias, "journal")
         return _podcast_route(skills, feed_id, args_text)
+    if skill_id == "us-tech-news":
+        return _tech_news_route(skills, args_text)
     return None
 
 
@@ -267,6 +280,50 @@ def _parse_podcast_cli_args(args_text: str) -> list[str]:
     return args
 
 
+def _parse_tech_cli_args(args_text: str) -> list[str]:
+    text = args_text.strip()
+    if not text:
+        return []
+    args: list[str] = []
+    tokens = text.split()
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        lower = token.lower()
+        if lower in ("force", "--force"):
+            args.append("--force")
+        elif lower in ("skip-summary", "--skip-summary"):
+            args.append("--skip-summary")
+        elif lower in ("skip-pdf", "--skip-pdf"):
+            args.append("--skip-pdf")
+        elif lower in ("hours", "--hours") and i + 1 < len(tokens):
+            i += 1
+            args.extend(["--hours", tokens[i]])
+        i += 1
+    return args
+
+
+def _tech_news_route(skills: Path, args_text: str = "") -> SkillRoute:
+    script = skills / "us-tech-news" / "process_report.py"
+    cli_args = _parse_tech_cli_args(args_text)
+    status = "背景產生美股科技市場日報…"
+    if "--force" in cli_args:
+        status = "背景重新產生美股科技市場日報…"
+    hint = " ".join(cli_args) if cli_args else "(今日)"
+    return SkillRoute(
+        skill_id="us-tech-news",
+        label="美股科技市場日報",
+        script=script,
+        args=cli_args,
+        status=status,
+        system_message=(
+            f"美股科技市場日報已加入背景佇列（RSS → agy 繁中摘要 → PDF）。"
+            f"參數：{hint}"
+        ),
+        feed_id="tech",
+    )
+
+
 def _podcast_route(
     skills: Path, feed_id: str, args_text: str = ""
 ) -> SkillRoute:
@@ -332,6 +389,8 @@ def format_skill_help() -> str:
         "  /journal [選項]  The Journal. 摘要（背景）",
         "  /pivot [選項]    Pivot 摘要（背景）",
         "                   例：/pivot force | /pivot index 1 | /pivot podscripts",
+        "  /tech [選項]     美股科技市場日報（背景）",
+        "                   例：/tech force | /tech hours 72",
         "也可用自然語言描述需求；未匹配時會交給 agy。",
     ]
     return "\n".join(lines)

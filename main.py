@@ -33,6 +33,10 @@ COMMANDS: dict[str, tuple[Path, str | None]] = {
         ROOT / ".agents" / "skills" / "podcast-summary" / "process_episode.py",
         "podcast",
     ),
+    "tech-news": (
+        ROOT / ".agents" / "skills" / "us-tech-news" / "process_report.py",
+        "tech",
+    ),
 }
 
 
