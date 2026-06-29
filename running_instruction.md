@@ -1,8 +1,8 @@
 # 啟動 Chat UI
 
 ```bash
-uv sync --extra ui --extra podcast --extra tech
-uv run --extra ui --extra podcast --extra tech python main.py chat
+uv sync --extra ui --extra stock --extra podcast --extra tech
+uv run --extra ui --extra stock --extra podcast --extra tech python main.py chat
 ```
 
 ---
@@ -13,10 +13,13 @@ uv run --extra ui --extra podcast --extra tech python main.py chat
 幫我更新台股籌碼報表
 
 / stock 2409
-只看友達（2409）的最新交易日籌碼（含主力買賣超與佔成交量）
+單檔模式：最新交易日籌碼 + Yahoo 新聞；agy 產出籌碼＋新聞＋次日情境推演
 
 / stock 2409 2026-06-26
-指定日期（若非交易日會自動改用最近交易日）
+單檔 + 指定日期（若非交易日會自動改用最近交易日）
+
+/ stock
+多檔 watchlist 比較模式（2330、2454 等；不含單檔新聞抓取）
 
 / stock 2409 2026-06-26 skip-major
 略過 Yahoo 主力（只抓 FinMind 欄位）
@@ -72,4 +75,7 @@ uv run --extra tech python main.py tech-news
 uv run --extra tech python main.py tech-news -- --force
 ```
 
-輸出目錄：`reports/journal/`、`reports/pivot/`（摘要含統一 `feed_id` metadata，供日後週報融合）；`reports/us-tech/`（美股科技日報）
+輸出目錄：
+- `reports/stock/{交易日}/tw_stock_{代碼}.csv`（籌碼資料）
+- `reports/stock/{交易日}/tw_stock_{代碼}.md`、`.pdf`（agy 分析，chat UI 背景產生）
+- `reports/journal/`、`reports/pivot/`、`reports/us-tech/`（其他 skill）

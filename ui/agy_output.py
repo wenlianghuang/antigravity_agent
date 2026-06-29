@@ -92,7 +92,7 @@ ARTIFACT_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 BARE_REPORT_PATH_RE = re.compile(
-    r"(?P<path>(?:reports/)?\S+/(?:\S+/)*\S+_(?:summary|report)\.(?:md|pdf))",
+    r"(?P<path>(?:reports/)?\S+/(?:\S+/)*(?:\S+_(?:summary|report)|tw_stock_\d+)\.(?:md|pdf))",
     re.IGNORECASE,
 )
 

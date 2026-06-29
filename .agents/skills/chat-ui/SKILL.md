@@ -10,7 +10,7 @@ description: 啟動 PyQt6 聊天介面，透過 agy CLI 自動核准權限執行
 
 | 觸發方式 | Skill |
 |----------|-------|
-| `/stock` 或台股關鍵字 | tw-stock-report（兩階段報告） |
+| `/stock [代碼] [日期]` 或台股關鍵字 | tw-stock-report（單檔：籌碼+新聞+情境推演；多檔：各別 agy 報告） |
 | `/url <網址>` 或網址檢查關鍵字 | url-checker |
 | `/guardian` 或 CPU/程序關鍵字 | process-guardian |
 | `/server [port]` 或 FastAPI 關鍵字 | auto-developer |
@@ -30,6 +30,11 @@ uv sync --extra ui --extra podcast --extra tech
 ```bash
 uv run --extra ui --extra podcast --extra tech python main.py chat
 ```
+
+## Output（台股籌碼）
+- 執行 `tw-stock-report/fetch_chip_report.py` → `reports/stock/{日期}/tw_stock_{代碼}.csv`
+- 聊天區僅顯示**簡短狀態**（股名、日期、檔案路徑），不列出籌碼數字
+- 背景 agy 完成後顯示 `.md` / `.pdf` 路徑
 
 ## Output（Podcast）
 - 背景執行 `podcast-summary/process_episode.py`

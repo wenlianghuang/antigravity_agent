@@ -53,6 +53,7 @@ from skill_router import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+AGY_LOG_DIR = PROJECT_ROOT / "reports" / ".agy_logs"
 STOCK_REPORT_SCRIPT = (
     PROJECT_ROOT / ".agents" / "skills" / "tw-stock-report" / "fetch_chip_report.py"
 )
@@ -78,16 +79,105 @@ def resolve_agy_bin() -> str:
     return found
 
 
+def extract_report_paths(script_output: str) -> list[Path]:
+    paths = [
+        Path(match.group(1).strip())
+        for match in REPORT_PATH_PATTERN.finditer(script_output)
+    ]
+    if paths:
+        return paths
+
+    stock_root = PROJECT_ROOT / "reports" / "stock"
+    if not stock_root.exists():
+        return []
+
+    date_dirs = sorted(
+        (path for path in stock_root.iterdir() if path.is_dir()),
+        key=lambda path: path.name,
+    )
+    if not date_dirs:
+        return []
+
+    latest_dir = date_dirs[-1]
+    return sorted(latest_dir.glob("tw_stock_*.csv"))
+
+
 def extract_report_path(script_output: str) -> Path | None:
-    match = REPORT_PATH_PATTERN.search(script_output)
-    if match:
-        return Path(match.group(1).strip())
-    reports_dir = PROJECT_ROOT / "reports"
-    candidates = sorted(reports_dir.glob("tw_chip_*.csv"))
-    return candidates[-1] if candidates else None
+    paths = extract_report_paths(script_output)
+    return paths[0] if paths else None
 
 
-def build_deep_summary_prompt(user_prompt: str, csv_path: Path) -> str:
+def _parse_csv_rows(csv_text: str) -> list[dict[str, str]]:
+    import csv
+    from io import StringIO
+
+    return list(csv.DictReader(StringIO(csv_text)))
+
+
+def _fetch_stock_news_text(row: dict[str, str]) -> str | None:
+    stock_id = str(row.get("代碼", "")).strip()
+    if not stock_id:
+        return None
+
+    skill_dir = PROJECT_ROOT / ".agents" / "skills" / "tw-stock-report"
+    if str(skill_dir) not in sys.path:
+        sys.path.insert(0, str(skill_dir))
+
+    from stock_news import fetch_news_text
+
+    return fetch_news_text(
+        stock_id,
+        str(row.get("名稱", stock_id)).strip(),
+        str(row.get("日期", "")).strip(),
+    )
+
+
+def build_single_stock_deep_prompt(
+    user_prompt: str,
+    csv_path: Path,
+    stock_id: str,
+    stock_name: str,
+    news_text: str | None,
+) -> str:
+    if news_text:
+        news_section = (
+            "以下為系統已擷取的近期新聞（請在分析中引用，不可臆造未列出的新聞）：\n\n"
+            f"{news_text}\n"
+        )
+    else:
+        news_section = (
+            "近期新聞：未取得（請僅依 CSV 籌碼分析，並註明缺少新聞來源）。\n"
+        )
+    return (
+        f"使用者請求：{user_prompt}\n\n"
+        f"這是「單檔個股」深度報告任務：{stock_name}（{stock_id}）。\n"
+        f"請先讀取 CSV 籌碼資料，並結合下方新聞內容分析。\n"
+        f"將完整報告正文直接輸出到 stdout（Markdown）。\n\n"
+        f"CSV 路徑：{csv_path}\n\n"
+        f"{news_section}\n"
+        "報告須包含：\n"
+        "1. 籌碼面解讀：收盤價與漲跌、三大法人、融資融券、當沖佔比；"
+        "若「主力_擷取狀態」為 ok，解讀主力買賣超與佔成交量\n"
+        "2. 近期新聞與事件：僅根據上方新聞內容，"
+        "整理與該股相關的利多/利空/中性因素\n"
+        "3. 籌碼與新聞交叉對照：說明法人/主力/融資券方向是否與新聞敘事一致或背離\n"
+        "4. 短線情境推演（下一個交易日）：列出 2～3 種可能情境"
+        "（例如延續賣壓、震盪洗籌、利空出盡反彈），"
+        "每種須寫明「觸發條件」與「可觀察訊號」，不可寫成保證漲跌或目標價\n"
+        "5. 次日觀察重點：3～5 個具體觀察項（如外資是否轉買、融券變化、"
+        "當沖占比、是否有新公告）\n"
+        "6. 資料來源（CSV 檔名）\n\n"
+        "流程與輸出要求：\n"
+        "- 必須先讀 CSV 再分析；新聞只能引用上方內容，不可臆造\n"
+        "- 籌碼數字必須與 CSV 一致；完成初稿後自我檢查再輸出最終版\n"
+        "- 不提供明確買賣建議或保證獲利；結尾加一句免責聲明\n"
+        "- 完整報告必須印在 stdout，不要只寫入檔案\n"
+        "- 不要加「工作摘要」、「本次工作摘要」或工具操作說明\n"
+        "- 不要寫「跨股票對照」章節（僅單檔）\n"
+    )
+
+
+def build_multi_stock_deep_prompt(user_prompt: str, csv_path: Path) -> str:
     return (
         f"使用者請求：{user_prompt}\n\n"
         f"請讀取以下 CSV 檔案（成交量與買賣超單位：張，1張=1000股），"
@@ -95,63 +185,57 @@ def build_deep_summary_prompt(user_prompt: str, csv_path: Path) -> str:
         f"並將完整報告正文直接輸出到 stdout（Markdown）。\n\n"
         f"CSV 路徑：{csv_path}\n\n"
         "報告須包含：\n"
-        "1. 每檔股票：收盤價與漲跌、三大法人買賣超方向與解讀、融資融券變化、當沖佔比\n"
-        "   若 CSV 含主力進出欄位且「主力_擷取狀態」為 ok，"
-        "須一併解讀主力買賣超與佔成交量；"
-        "若狀態非 ok，明確註明主力資料不可用、勿臆測\n"
-        "2. 跨股票對照（法人態度差異、當沖活躍度比較）\n"
-        "3. 籌碼面風險與短線觀察（客觀描述，勿給明確買賣建議）\n"
-        "4. CSV 檔案路徑\n\n"
+        "1. 籌碼面解讀：收盤價與漲跌、三大法人、融資融券、當沖佔比；"
+        "若「主力_擷取狀態」為 ok，解讀主力買賣超與佔成交量\n"
+        "2. 籌碼面風險與短線觀察（客觀描述，勿給明確買賣建議）\n"
+        "3. 資料來源（CSV 檔名）\n\n"
         "流程與輸出要求：\n"
         "- 必須先讀取 CSV 再分析，不可臆測資料\n"
         "- 完成初稿後自我檢查數字是否與 CSV 一致，修正後再輸出最終版\n"
-        "- 完整報告必須印在 stdout，不要只寫入檔案，也不要只在 stdout 輸出簡短確認訊息\n"
+        "- 完整報告必須印在 stdout，不要只寫入檔案\n"
         "- 不要加「工作摘要」、「本次工作摘要」或工具操作說明\n"
     )
 
 
-def build_local_stock_summary(csv_path: Path, csv_text: str) -> str:
-    import csv
-    from io import StringIO
+def build_deep_summary_prompt(
+    user_prompt: str, csv_path: Path, csv_text: str
+) -> str:
+    rows = _parse_csv_rows(csv_text)
+    if len(rows) == 1:
+        row = rows[0]
+        stock_id = str(row.get("代碼", "")).strip()
+        stock_name = str(row.get("名稱", stock_id)).strip()
+        news_text = _fetch_stock_news_text(row)
+        return build_single_stock_deep_prompt(
+            user_prompt, csv_path, stock_id, stock_name, news_text
+        )
+    return build_multi_stock_deep_prompt(user_prompt, csv_path)
 
-    reader = csv.DictReader(StringIO(csv_text))
-    rows = list(reader)
-    if not rows:
-        return f"籌碼資料已寫入 {csv_path}，但 CSV 為空。"
 
-    lines = [f"台股籌碼摘要（{csv_path.name}）", ""]
-    for row in rows:
+def build_brief_stock_notice(csv_path: Path, csv_text: str) -> str:
+    rows = _parse_csv_rows(csv_text)
+    if len(rows) == 1:
+        row = rows[0]
         name = row.get("名稱", "")
         code = row.get("代碼", "")
-        close = row.get("收盤價", "")
-        spread = row.get("漲跌幅", "")
-        foreign = row.get("外資買賣超_張", "")
-        trust = row.get("投信買賣超_張", "")
-        dealer = row.get("自營商買賣超_張", "")
-        margin_delta = row.get("融資增減_張", "")
-        short_delta = row.get("融券增減_張", "")
-        day_ratio = row.get("當沖佔成交量_%", "")
-        major_net = row.get("主力買賣超_張", "")
-        major_status = row.get("主力_擷取狀態", "")
-        lines.append(f"{name}（{code}）收盤 {close} 元，漲跌幅 {spread}")
-        lines.append(
-            f"  法人：外資 {foreign} 張、投信 {trust} 張、自營 {dealer} 張"
+        trade_date = row.get("日期", "")
+        return (
+            f"{name}（{code}）{trade_date} 籌碼已寫入：{csv_path}\n"
+            f"背景 agy 分析完成後將產生 {csv_path.stem}.md / .pdf。"
         )
-        lines.append(
-            f"  信用：融資增減 {margin_delta} 張、融券增減 {short_delta} 張"
-        )
-        lines.append(f"  當沖佔成交量 {day_ratio}%")
-        if major_status == "ok" and major_net not in ("", None):
-            major_rate = row.get("主力佔成交量_%", "")
-            lines.append(
-                f"  主力：買賣超 {major_net} 張，佔成交量 {major_rate}%"
-            )
-        elif major_status:
-            lines.append(f"  主力：不可用（{major_status}）")
-        lines.append("")
-
-    lines.append(f"完整資料：{csv_path}")
-    return "\n".join(lines).strip()
+    codes = "、".join(
+        f"{row.get('名稱', '')}（{row.get('代碼', '')}）"
+        for row in rows
+        if row.get("代碼")
+    )
+    report_dir = csv_path.parent
+    lines = [
+        f"籌碼資料已寫入：{report_dir}",
+        f"共 {len(rows)} 檔 CSV；agy 分析完成後將產生同名的 .md / .pdf。",
+    ]
+    if codes:
+        lines.insert(1, f"股票：{codes}")
+    return "\n".join(lines)
 
 
 def escape_html(text: str) -> str:
@@ -205,7 +289,7 @@ class ChatWindow(QMainWindow):
 
         hint = QLabel(
             "輸入問題或 slash 指令（/stock、/url、/guardian、/server、/journal、/pivot）。"
-            "台股籌碼會先抓取 CSV、顯示本機摘要並產生 baseline 報告；"
+            "台股籌碼會先抓取 CSV，並於背景執行 agy 分析（完成後顯示 .md / .pdf 路徑）；"
             "Journal / Pivot 於背景執行（Whisper + 摘要），完成後顯示簡短預覽與 PDF 連結；"
             "其他 skill 直接執行對應腳本；未匹配時交給 agy CLI。"
         )
@@ -532,14 +616,20 @@ class ChatWindow(QMainWindow):
         self._agy_runner.start(agy_bin, args, PROJECT_ROOT)
 
     def _enqueue_background_summary(self, csv_path: Path, csv_text: str) -> None:
-        prompt = build_deep_summary_prompt(self._pending_user_prompt, csv_path)
+        prompt = build_deep_summary_prompt(self._pending_user_prompt, csv_path, csv_text)
+        rows = _parse_csv_rows(csv_text)
+        mode_label = (
+            f"單檔 {rows[0].get('名稱', '')}（{rows[0].get('代碼', '')}）"
+            if len(rows) == 1
+            else f"{len(rows)} 檔比較"
+        )
         job_id = BackgroundSummaryManager.make_job_id(csv_path)
         started = self._bg_manager.start_job(job_id, prompt, csv_path, csv_text)
         if started:
             self._append_message(
                 "system",
-                f"背景深度分析已啟動（{csv_path.name}，agy 將讀取 CSV 分析），"
-                "完成後會覆寫 baseline 報告。",
+                f"背景 agy 分析已啟動（{csv_path.name}，{mode_label}），"
+                "完成後將寫入同目錄的 .md 與 .pdf。",
             )
             if not self._foreground_busy() and not self._typewriter_timer.isActive():
                 self.status_label.setText(self._idle_status())
@@ -547,7 +637,7 @@ class ChatWindow(QMainWindow):
 
         self._append_message(
             "system",
-            "無法啟動背景 agy（可能未安裝 agy），僅保留本機摘要與 CSV。",
+            "無法啟動背景 agy（可能未安裝 agy），僅保留 CSV 資料。",
         )
 
     def _on_bg_job_started(self, job_id: str, csv_name: str) -> None:
@@ -575,7 +665,7 @@ class ChatWindow(QMainWindow):
             )
             md_path, pdf_path = write_summary_artifacts(csv_path, summary_text, meta)
             lines = [
-                f"背景深度報告已完成（agy，耗時 {duration_sec:.1f} 秒）",
+                f"agy 分析完成（{csv_path.stem}，耗時 {duration_sec:.1f} 秒）",
                 f"Markdown：{md_path}",
             ]
             if pdf_path:
@@ -585,16 +675,15 @@ class ChatWindow(QMainWindow):
             self._append_message("system", "\n".join(lines))
         else:
             raw_len, cleaned_len = output_lengths(text)
-            log_path = write_bg_agy_raw_log(csv_path.parent, job_id, text)
+            log_path = write_bg_agy_raw_log(AGY_LOG_DIR, job_id, text)
             if exit_code != 0:
                 reason = f"exit {exit_code}"
             else:
                 reason = f"stdout 僅 {raw_len} 字（清理後 {cleaned_len} 字）"
-            baseline_md, _ = summary_paths_for_csv(csv_path)
             self._append_message(
                 "system",
-                f"背景 agy 深度分析未完成（{job_id}，{reason}，耗時 {duration_sec:.1f} 秒）。\n"
-                f"baseline 報告仍保留：{baseline_md}\n"
+                f"agy 分析未完成（{csv_path.name}，{reason}，耗時 {duration_sec:.1f} 秒）。\n"
+                f"CSV 仍保留：{csv_path}\n"
                 f"原始輸出 log：{log_path}",
             )
 
@@ -760,39 +849,30 @@ class ChatWindow(QMainWindow):
             self._set_busy(False, f"結束（exit {exit_code}）")
             self._append_message("system", f"籌碼腳本失敗，exit code = {exit_code}")
             if text:
-                self._append_message("assistant", text)
+                self._append_message("assistant", brief_chat_text(text))
             self._run_mode = "idle"
             return
 
-        csv_path = extract_report_path(text)
-        if not csv_path or not csv_path.exists():
+        csv_paths = extract_report_paths(text)
+        if not csv_paths:
             self._set_busy(False, "完成")
             self._append_message("system", "腳本完成但找不到輸出 CSV。")
             self._run_mode = "idle"
             return
 
-        csv_text = csv_path.read_text(encoding="utf-8-sig")
-        local_summary = build_local_stock_summary(csv_path, csv_text)
+        notices: list[str] = []
+        for csv_path in csv_paths:
+            if not csv_path.exists():
+                continue
+            csv_text = csv_path.read_text(encoding="utf-8-sig")
+            notices.append(build_brief_stock_notice(csv_path, csv_text))
+            self._enqueue_background_summary(csv_path, csv_text)
 
-        self._append_message(
-            "system",
-            f"籌碼 CSV 已產生：{csv_path}\n以下為即時本機摘要，深度分析於背景進行中。",
-        )
-        self._append_message("assistant", local_summary)
-
-        baseline_meta = ReportMeta(source="本機模板", version="baseline")
-        md_path, pdf_path = write_summary_artifacts(csv_path, local_summary, baseline_meta)
-        baseline_lines = [
-            "已產生 baseline 報告（本機模板，供即時查閱）：",
-            f"Markdown：{md_path}",
-        ]
-        if pdf_path:
-            baseline_lines.append(f"PDF：{pdf_path}")
-        self._append_message("system", "\n".join(baseline_lines))
+        if notices:
+            self._append_message("system", "\n\n".join(notices))
 
         self._run_mode = "idle"
         self._set_busy(False, self._idle_status())
-        self._enqueue_background_summary(csv_path, csv_text)
 
     def _finalize_assistant_message(self, text: str, *, used_typewriter: bool) -> None:
         self._show_live_panel(False)

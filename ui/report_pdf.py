@@ -20,11 +20,7 @@ class ReportMeta:
 
 
 def summary_paths_for_csv(csv_path: Path) -> tuple[Path, Path]:
-    base = csv_path.with_suffix("")
-    return (
-        base.parent / f"{base.name}_summary.md",
-        base.parent / f"{base.name}_summary.pdf",
-    )
+    return csv_path.with_suffix(".md"), csv_path.with_suffix(".pdf")
 
 
 def format_report_metadata(meta: ReportMeta) -> str:
@@ -81,10 +77,9 @@ def _find_cjk_font() -> tuple[Path, int] | None:
 
 
 def _markdown_for_report(csv_path: Path, body: str, meta: ReportMeta) -> str:
-    version_label = "即時 baseline" if meta.version == "baseline" else "深度分析"
     return (
-        f"# 台股籌碼分析報告（{version_label}）\n\n"
-        f"**來源 CSV：** `{csv_path}`\n\n"
+        f"# 台股籌碼分析報告\n\n"
+        f"**資料檔：** `{csv_path.name}`\n\n"
         f"## 報告資訊\n\n"
         f"{format_report_metadata(meta)}\n\n"
         f"---\n\n"
@@ -137,11 +132,11 @@ def write_summary_pdf(
     )
     pdf.set_font("CJK", size=12)
 
-    version_label = "即時 baseline" if meta.version == "baseline" else "深度分析"
+    version_label = "深度分析"
     _pdf_write_line(pdf, f"台股籌碼分析報告（{version_label}）", line_height=8)
     pdf.ln(2)
     pdf.set_font("CJK", size=10)
-    _pdf_write_line(pdf, f"來源 CSV：{csv_path}", line_height=6)
+    _pdf_write_line(pdf, f"資料檔：{csv_path.name}", line_height=6)
     for line in format_report_metadata(meta).splitlines():
         _pdf_write_line(
             pdf,

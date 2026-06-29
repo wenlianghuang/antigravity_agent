@@ -45,13 +45,12 @@ export FINMIND_TOKEN=""   # 選填
 python3 .agents/skills/tw-stock-report/fetch_chip_report.py
 ```
 
-指定股票與輸出路徑：
+指定股票與日期：
 
 ```bash
 python3 .agents/skills/tw-stock-report/fetch_chip_report.py \
   --stocks 2409 \
-  --date 2026-06-26 \
-  --output reports/my_chip.csv
+  --date 2026-06-26
 ```
 
 僅 FinMind、不要 Yahoo 主力：
@@ -60,11 +59,22 @@ python3 .agents/skills/tw-stock-report/fetch_chip_report.py \
 python3 .agents/skills/tw-stock-report/fetch_chip_report.py --skip-major
 ```
 
-chat UI `/stock` 會執行完整流程（FinMind + Yahoo 主力 → agy 深度分析）。
+chat UI `/stock` 會執行完整流程（FinMind + Yahoo 主力 → agy 產出 .md / .pdf）。
 
 ## Output
-- 預設輸出：`./reports/tw_chip_{日期}.csv`（UTF-8 BOM，Excel 可直接開啟）
-- 一行一檔股票
+
+目錄結構（每檔股票一組，僅三個檔案）：
+
+```
+reports/stock/{交易日}/
+  tw_stock_2409.csv    # 完整籌碼資料
+  tw_stock_2409.md     # agy 分析（chat UI 背景產生）
+  tw_stock_2409.pdf    # agy 分析 PDF
+```
+
+- 每檔股票各自一個 CSV（單列）
+- 新聞在 agy 分析時即時擷取，不另存檔案
+- agy 失敗時的 debug log 寫入 `reports/.agy_logs/`（不在 stock 日期目錄內）
 
 ## Watchlist
 編輯 `.agents/skills/tw-stock-report/watchlist.txt`，一行一個股票代碼。
@@ -75,9 +85,9 @@ chat UI `/stock` 會執行完整流程（FinMind + Yahoo 主力 → agy 深度�
 | 資料源 | FinMind REST API；主力進出來自 Yahoo 股市 SSR |
 | 單位 | 股數欄位換算為張（÷1000，四捨五入）；融資融券餘額本身即為張 |
 | 更新時間 | 股價 ~17:30；法人/融資券 ~21:00；當沖 ~21:30；**主力進出 ~21:30** |
-| 主力日期 | 若 FinMind 交易日較新但 Yahoo 主力尚未更新，會標 `date_mismatch` 並留空主力欄位 |
-| 非交易日 | 週末或國定假日會自動改用最近一個台股交易日（含未指定 `--date` 或指定到假日） |
+| 主力日期 | 依 CSV 交易日呼叫 Yahoo API 取歷史主力；API 失敗時才退回 SSR 最新頁 |
+| 非交易日 | 週末或國定假日會自動改用最近一個台股交易日 |
 
 ## Validation
-- 腳本 exit 0 且印出 CSV 路徑
-- CSV 含所有 watchlist 股票各一行
+- 腳本 exit 0 且印出 `reports/stock/{date}/` 下的 CSV 路徑
+- 每檔股票各一個 `tw_stock_{代碼}.csv`
