@@ -1,0 +1,14 @@
+{
+  "journal": {
+    "name": "The Journal.",
+    "rss_url": "https://video-api.wsj.com/podcast/rss/wsj/the-journal",
+    "podscripts_slug": "the-journal",
+    "output_dir": "reports/journal"
+  },
+  "pivot": {
+    "name": "Pivot",
+    "rss_url": "https://feeds.megaphone.fm/pivot",
+    "podscripts_slug": "pivot",
+    "output_dir": "reports/pivot"
+  }
+}

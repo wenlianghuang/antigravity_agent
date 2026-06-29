@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
-"""Fetch Taiwan stock chip / flow data from FinMind and export a summary table."""
+"""Fetch Taiwan stock chip / flow data from FinMind + Yahoo 主力進出, export CSV."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pandas as pd
 import requests
 
 FINMIND_DATA_URL = "https://api.finmindtrade.com/api/v4/data"
+YAHOO_BROKER_URL = "https://tw.stock.yahoo.com/quote/{symbol}.TW/broker-trading"
+YAHOO_BROKER_API = (
+    "https://tw.stock.yahoo.com/_td-stock/api/resource/"
+    "StockServices.brokerTrades;crumb=;symbol={symbol}.TW;date={iso_date}"
+)
+YAHOO_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
 DEFAULT_WATCHLIST = Path(__file__).with_name("watchlist.txt")
 SHARES_PER_LOT = 1000
 
@@ -173,6 +184,140 @@ def calc_foreign_net(row: dict[str, Any]) -> int:
     return buy - sell
 
 
+class YahooMajorFlowClient:
+    def __init__(self) -> None:
+        self.session = requests.Session()
+        self.session.headers["User-Agent"] = YAHOO_USER_AGENT
+
+    def fetch_broker_html(self, stock_id: str) -> str:
+        response = self.session.get(
+            YAHOO_BROKER_URL.format(symbol=stock_id),
+            timeout=60,
+        )
+        response.raise_for_status()
+        return response.text
+
+    def fetch_major_flow_for_date(
+        self, stock_id: str, trade_date: str
+    ) -> tuple[str, int, float]:
+        iso_date = quote(f"{trade_date}T00:00:00+08:00", safe="")
+        response = self.session.get(
+            YAHOO_BROKER_API.format(symbol=stock_id, iso_date=iso_date),
+            timeout=60,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        rows = payload.get("list") or []
+        if not rows:
+            raise ValueError(f"Yahoo API 無 {trade_date} 主力資料")
+
+        item = rows[0]
+        resolved_date = str(item["date"]).split("T", 1)[0]
+        if resolved_date != trade_date:
+            raise ValueError(
+                f"Yahoo API 日期不符（要求 {trade_date} / 回傳 {resolved_date}）"
+            )
+
+        net_lots = int(item["totalDifferenceVolK"])
+        volume_rate_pct = round(float(item["tradeVolumeRate"]) * 100, 2)
+        return resolved_date, net_lots, volume_rate_pct
+
+
+def _extract_json_object(html: str, marker: str) -> dict[str, Any]:
+    idx = html.find(marker)
+    if idx < 0:
+        raise ValueError(f"找不到 {marker!r}")
+
+    start = idx + len(marker)
+    if start >= len(html) or html[start] != "{":
+        raise ValueError(f"{marker!r} 後方不是 JSON 物件")
+
+    depth = 0
+    in_string = False
+    escape = False
+    end = start
+    for pos in range(start, len(html)):
+        ch = html[pos]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = pos + 1
+                break
+
+    if depth != 0:
+        raise ValueError(f"無法解析 {marker!r} 的 JSON 物件")
+
+    return json.loads(html[start:end])
+
+
+def parse_yahoo_major_flow(html: str) -> tuple[str, int, float]:
+    payload = _extract_json_object(html, '"brokerTrades":{"data":')
+    trade_date = str(payload["date"]).split("T", 1)[0]
+    net_lots = int(payload["totalDifferenceVolK"])
+    volume_rate_pct = round(float(payload["tradeVolumeRate"]) * 100, 2)
+    return trade_date, net_lots, volume_rate_pct
+
+
+def attach_major_flow(
+    row: dict[str, Any],
+    yahoo: YahooMajorFlowClient,
+) -> dict[str, Any]:
+    stock_id = str(row["代碼"])
+    csv_date = str(row.get("日期", "")).strip()
+    row["主力買賣超_張"] = ""
+    row["主力佔成交量_%"] = ""
+    row["主力_擷取狀態"] = ""
+
+    if not csv_date:
+        row["主力_擷取狀態"] = "missing_trade_date"
+        return row
+
+    try:
+        yahoo_date, net_lots, volume_rate_pct = yahoo.fetch_major_flow_for_date(
+            stock_id, csv_date
+        )
+    except Exception as api_exc:
+        try:
+            yahoo_date, net_lots, volume_rate_pct = parse_yahoo_major_flow(
+                yahoo.fetch_broker_html(stock_id)
+            )
+            if yahoo_date != csv_date:
+                row["主力_擷取狀態"] = (
+                    f"date_mismatch(csv={csv_date},yahoo={yahoo_date},api={api_exc})"
+                )
+                print(
+                    f"{stock_id}: 主力日期不符（CSV {csv_date} / Yahoo {yahoo_date}），欄位留空",
+                    file=sys.stderr,
+                )
+                return row
+        except Exception as html_exc:
+            row["主力_擷取狀態"] = f"fetch_failed:api={api_exc};html={html_exc}"
+            print(f"ERROR: {stock_id} 主力進出擷取失敗：{api_exc}", file=sys.stderr)
+            return row
+
+    row["主力買賣超_張"] = net_lots
+    row["主力佔成交量_%"] = volume_rate_pct
+    row["主力_擷取狀態"] = "ok"
+    print(
+        f"{stock_id}: 主力買賣超 {net_lots} 張，佔成交量 {volume_rate_pct}%",
+        file=sys.stderr,
+    )
+    return row
+
+
 def build_stock_row(
     client: FinMindClient,
     stock_id: str,
@@ -290,10 +435,14 @@ def build_stock_row(
     }
 
 
-def default_output_path(trade_date: str) -> Path:
-    reports_dir = Path.cwd() / "reports"
-    reports_dir.mkdir(parents=True, exist_ok=True)
-    return reports_dir / f"tw_chip_{trade_date}.csv"
+def stock_report_dir(trade_date: str) -> Path:
+    path = Path.cwd() / "reports" / "stock" / trade_date
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def stock_csv_path(trade_date: str, stock_id: str) -> Path:
+    return stock_report_dir(trade_date) / f"tw_stock_{stock_id}.csv"
 
 
 def parse_args() -> argparse.Namespace:
@@ -309,14 +458,15 @@ def parse_args() -> argparse.Namespace:
         help="交易日期 YYYY-MM-DD；未指定則使用最近交易日",
     )
     parser.add_argument(
-        "--output",
-        help="輸出 CSV 路徑；未指定則寫入 ./reports/tw_chip_{date}.csv",
-    )
-    parser.add_argument(
         "--watchlist",
         type=Path,
         default=DEFAULT_WATCHLIST,
         help="自訂 watchlist 路徑",
+    )
+    parser.add_argument(
+        "--skip-major",
+        action="store_true",
+        help="略過 Yahoo 主力進出（僅 FinMind 欄位）",
     )
     return parser.parse_args()
 
@@ -333,29 +483,36 @@ def main() -> int:
             datetime.strptime(trade_date, "%Y-%m-%d").date() - timedelta(days=10)
         ).isoformat()
         stock_names = load_stock_names(client)
+        yahoo = None if args.skip_major else YahooMajorFlowClient()
 
-        rows = [
-            build_stock_row(
+        rows: list[dict[str, Any]] = []
+        for stock_id in stock_ids:
+            row = build_stock_row(
                 client,
                 stock_id,
                 stock_names.get(stock_id, ""),
                 trade_date,
                 lookback_start,
             )
-            for stock_id in stock_ids
-        ]
+            if yahoo is not None:
+                row = attach_major_flow(row, yahoo)
+            rows.append(row)
 
-        df = pd.DataFrame(rows)
-        output_path = Path(args.output) if args.output else default_output_path(trade_date)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        df.to_csv(output_path, index=False, encoding="utf-8-sig")
+        output_dir = stock_report_dir(trade_date)
+        output_paths: list[Path] = []
+        for row in rows:
+            stock_id = str(row["代碼"])
+            csv_path = stock_csv_path(trade_date, stock_id)
+            pd.DataFrame([row]).to_csv(csv_path, index=False, encoding="utf-8-sig")
+            output_paths.append(csv_path)
 
         print(f"交易日期: {trade_date}")
         if date_note:
             print(date_note)
-        print(f"輸出檔案: {output_path.resolve()}")
+        print(f"輸出目錄: {output_dir.resolve()}")
+        for csv_path in output_paths:
+            print(f"輸出檔案: {csv_path.resolve()}")
         print(f"股票檔數: {len(rows)}")
-        print(df.to_string(index=False))
         return 0
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
