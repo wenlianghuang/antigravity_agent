@@ -11,6 +11,7 @@ description: 啟動 PyQt6 聊天介面，透過 agy CLI 自動核准權限執行
 | 觸發方式 | Skill |
 |----------|-------|
 | `/stock [代碼] [日期]` 或台股關鍵字 | tw-stock-report（單檔：籌碼+新聞+情境推演；多檔：各別 agy 報告） |
+| `/gate <代碼>` 或報告品質關鍵字 | report-gate（agy 產報 + 驗證閉環，需先有 CSV） |
 | `/url <網址>` 或網址檢查關鍵字 | url-checker |
 | `/guardian` 或 CPU/程序關鍵字 | process-guardian |
 | `/server [port]` 或 FastAPI 關鍵字 | auto-developer |

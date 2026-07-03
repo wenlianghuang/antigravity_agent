@@ -41,6 +41,10 @@ US_TECH_NEWS_KEYWORDS = re.compile(
     r"科技.*新聞.*日報|tech.*news.*report|us[- ]?tech",
     re.IGNORECASE,
 )
+REPORT_GATE_KEYWORDS = re.compile(
+    r"report[- ]?gate|報告品質|品質閉環|gate.*報告|驗證.*股報",
+    re.IGNORECASE,
+)
 GENERIC_PODCAST_KEYWORDS = re.compile(
     r"podcast.*摘要|podcast.*总结|podcast.*總結",
     re.IGNORECASE,
@@ -72,6 +76,8 @@ SLASH_ALIASES: dict[str, str] = {
     "tech": "us-tech-news",
     "tech-news": "us-tech-news",
     "us-tech": "us-tech-news",
+    "gate": "report-gate",
+    "report-gate": "report-gate",
 }
 
 SLASH_PODCAST_FEED: dict[str, str] = {
@@ -191,6 +197,9 @@ def route_prompt(prompt: str, project_root: Path) -> SkillRoute | None:
     if US_TECH_NEWS_KEYWORDS.search(stripped):
         return _tech_news_route(skills, "")
 
+    if REPORT_GATE_KEYWORDS.search(stripped):
+        return _report_gate_route(skills, stripped)
+
     if GENERIC_PODCAST_KEYWORDS.search(stripped):
         return _podcast_route(skills, "journal", "")
 
@@ -222,6 +231,8 @@ def _route_slash(alias: str, args_text: str, skills: Path) -> SkillRoute | None:
         return _podcast_route(skills, feed_id, args_text)
     if skill_id == "us-tech-news":
         return _tech_news_route(skills, args_text)
+    if skill_id == "report-gate":
+        return _report_gate_route(skills, args_text)
     return None
 
 
@@ -316,6 +327,63 @@ def _parse_podcast_cli_args(args_text: str) -> list[str]:
     if "--latest" not in args and "--index" not in args:
         args.insert(0, "--latest")
     return args
+
+
+def _parse_report_gate_args(args_text: str) -> list[str]:
+    text = (args_text or "").strip()
+    if not text:
+        return []
+
+    args: list[str] = []
+    date_match = DATE_PATTERN.search(text)
+    if date_match:
+        args.extend(["--date", date_match.group(1)])
+        text = text.replace(date_match.group(1), " ")
+
+    tokens = text.split()
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        lower = token.lower()
+        if lower in ("validate-only", "--validate-only"):
+            args.append("--validate-only")
+        elif lower in ("skip-pdf", "--skip-pdf"):
+            args.append("--skip-pdf")
+        elif lower in ("date", "--date") and i + 1 < len(tokens):
+            i += 1
+            args.extend(["--date", tokens[i]])
+        elif lower in ("max-rounds", "--max-rounds") and i + 1 < len(tokens):
+            i += 1
+            args.extend(["--max-rounds", tokens[i]])
+        elif lower in ("csv", "--csv") and i + 1 < len(tokens):
+            i += 1
+            args.extend(["--csv", tokens[i]])
+        elif STOCK_ID_PATTERN.fullmatch(token):
+            args.append(token)
+        i += 1
+    return args
+
+
+def _report_gate_route(skills: Path, args_text: str = "") -> SkillRoute:
+    script = skills / "report-gate" / "report_gate.py"
+    cli_args = _parse_report_gate_args(args_text)
+    stock_ids = [arg for arg in cli_args if STOCK_ID_PATTERN.fullmatch(arg)]
+    status = "Report Gate：agy 產報 + 品質驗證閉環…"
+    if "--validate-only" in cli_args:
+        status = "Report Gate：驗證既有股報…"
+    hint = " ".join(cli_args) if cli_args else "(請提供代碼，例如 /gate 2409)"
+    label = f"Report Gate（{stock_ids[0]}）" if stock_ids else "Report Gate"
+    return SkillRoute(
+        skill_id="report-gate",
+        label=label,
+        script=script,
+        args=cli_args,
+        status=status,
+        system_message=(
+            f"Report Gate 已啟動（CSV → agy → 驗證 → 必要時修正）。"
+            f"參數：{hint}"
+        ),
+    )
 
 
 def _parse_tech_cli_args(args_text: str) -> list[str]:
@@ -429,6 +497,8 @@ def format_skill_help() -> str:
         "                   例：/pivot force | /pivot index 1 | /pivot podscripts",
         "  /tech [選項]     美股科技市場日報（背景）",
         "                   例：/tech force | /tech hours 72",
+        "  /gate <代碼>     單檔股報品質閉環（agy + 驗證）",
+        "                   例：/gate 2409 | /gate 2409 validate-only",
         "也可用自然語言描述需求；未匹配時會交給 agy。",
     ]
     return "\n".join(lines)

@@ -24,6 +24,15 @@ uv run --extra ui --extra stock --extra podcast --extra tech python main.py chat
 / stock 2409 2026-06-26 skip-major
 略過 Yahoo 主力（只抓 FinMind 欄位）
 
+/ gate 2409
+單檔 Report Gate：agy 產深度股報 → 規則驗證 → 不合格自動修正（最多 3 輪）
+
+/ gate 2409 2026-07-02
+指定交易日 CSV 跑 Report Gate
+
+/ gate 2409 validate-only
+只驗證既有 .md，不呼叫 agy
+
 / url https://example.com
 檢查網址 https://google.com 是否正常
 
@@ -59,6 +68,11 @@ Pivot 改用 Podscripts 逐字稿，跳過 Whisper
 # CLI（不加 Chat UI）
 
 ```bash
+# Report Gate（需先有 CSV）
+uv run --extra ui --extra stock python main.py report-gate -- 2409
+uv run --extra ui --extra stock python main.py report-gate -- 2409 --date 2026-07-02
+uv run --extra ui --extra stock python main.py report-gate -- 2409 --validate-only
+
 # 列出 feed
 uv run --extra podcast python main.py podcast --list-feeds
 
@@ -77,5 +91,7 @@ uv run --extra tech python main.py tech-news -- --force
 
 輸出目錄：
 - `reports/stock/{交易日}/tw_stock_{代碼}.csv`（籌碼資料）
-- `reports/stock/{交易日}/tw_stock_{代碼}.md`、`.pdf`（agy 分析，chat UI 背景產生）
+- `reports/stock/{交易日}/tw_stock_{代碼}.md`、`.pdf`（agy 分析；Report Gate 或 chat UI 背景產生）
+- `reports/stock/{交易日}/tw_stock_{代碼}.gate.log`（Report Gate 每輪驗證紀錄）
+- `reports/stock/{交易日}/tw_stock_{代碼}.gate.rounds/`（各輪 prompt / 正文 / 驗證，含 `index.md` 比較索引）
 - `reports/journal/`、`reports/pivot/`、`reports/us-tech/`（其他 skill）
