@@ -8,6 +8,17 @@ from pathlib import Path
 
 LINK_PATTERN = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 INLINE_CODE_PATTERN = re.compile(r"`([^`]+)`")
+# CJK PDF fonts (e.g. Arial Unicode MS) lack color emoji and many symbols.
+_PDF_UNSUPPORTED_SYMBOLS_RE = re.compile(
+    "["
+    "\U0001F300-\U0001F9FF"
+    "\U00002600-\U000027BF"
+    "\U0001F600-\U0001F64F"
+    "\U0001F680-\U0001F6FF"
+    "\U0001F1E0-\U0001F1FF"
+    r"]\s*",
+    flags=re.UNICODE,
+)
 
 
 @dataclass(frozen=True)
@@ -37,12 +48,18 @@ def format_report_metadata(meta: ReportMeta) -> str:
     return "\n".join(lines)
 
 
+def sanitize_pdf_text(text: str) -> str:
+    """Remove emoji and symbols that CJK PDF fonts cannot render."""
+    return _PDF_UNSUPPORTED_SYMBOLS_RE.sub("", text)
+
+
 def plain_text_line(line: str) -> str:
     """Convert a markdown line to readable plain text for PDF."""
     text = line.rstrip()
     if not text.strip():
         return ""
 
+    text = sanitize_pdf_text(text)
     text = LINK_PATTERN.sub(r"\1", text)
     text = INLINE_CODE_PATTERN.sub(r"\1", text)
     text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
@@ -60,7 +77,7 @@ def plain_text_line(line: str) -> str:
         indent = "  " * (len(bullet.group(1)) // 2 + 1)
         return f"{indent}• {bullet.group(2).strip()}"
 
-    return text.strip()
+    return sanitize_pdf_text(text.strip())
 
 
 def _find_cjk_font() -> tuple[Path, int] | None:
