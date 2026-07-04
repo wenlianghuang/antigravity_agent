@@ -402,6 +402,15 @@ def _parse_tech_cli_args(args_text: str) -> list[str]:
             args.append("--skip-summary")
         elif lower in ("skip-pdf", "--skip-pdf"):
             args.append("--skip-pdf")
+        elif lower in ("skip-html", "--skip-html"):
+            args.append("--skip-html")
+        elif lower in ("render-slides", "--render-slides"):
+            args.append("--render-slides")
+        elif lower in ("validate-only", "--validate-only"):
+            args.append("--validate-only")
+        elif lower in ("max-rounds", "--max-rounds") and i + 1 < len(tokens):
+            i += 1
+            args.extend(["--max-rounds", tokens[i]])
         elif lower in ("hours", "--hours") and i + 1 < len(tokens):
             i += 1
             args.extend(["--hours", tokens[i]])
@@ -423,7 +432,7 @@ def _tech_news_route(skills: Path, args_text: str = "") -> SkillRoute:
         args=cli_args,
         status=status,
         system_message=(
-            f"美股科技市場日報已加入背景佇列（RSS → agy 繁中摘要 → PDF）。"
+            f"美股科技市場日報已加入背景佇列（RSS → agy 驗證閉環 → slide HTML / PDF）。"
             f"參數：{hint}"
         ),
         feed_id="tech",

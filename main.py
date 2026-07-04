@@ -41,6 +41,10 @@ COMMANDS: dict[str, tuple[Path, str | None]] = {
         ROOT / ".agents" / "skills" / "report-gate" / "report_gate.py",
         "ui,stock",
     ),
+    "daily-stock": (
+        ROOT / ".agents" / "skills" / "daily-stock-pipeline" / "daily_stock_pipeline.py",
+        "ui,stock",
+    ),
 }
 
 

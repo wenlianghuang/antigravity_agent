@@ -139,6 +139,8 @@ def build_single_stock_deep_prompt(
     stock_name: str,
     news_text: str | None,
 ) -> str:
+    from stock_prompts import build_single_stock_analysis_prompt_suffix
+
     if news_text:
         news_section = (
             "以下為系統已擷取的近期新聞（請在分析中引用，不可臆造未列出的新聞）：\n\n"
@@ -148,33 +150,13 @@ def build_single_stock_deep_prompt(
         news_section = (
             "近期新聞：未取得（請僅依 CSV 籌碼分析，並註明缺少新聞來源）。\n"
         )
-    return (
-        f"使用者請求：{user_prompt}\n\n"
-        f"這是「單檔個股」深度報告任務：{stock_name}（{stock_id}）。\n"
-        f"請先讀取 CSV 籌碼資料，並結合下方新聞內容分析。\n"
-        f"將完整報告正文直接輸出到 stdout（Markdown）。\n\n"
-        f"CSV 路徑：{csv_path}\n\n"
-        f"{news_section}\n"
-        "報告須包含：\n"
-        "1. 籌碼面解讀：收盤價與漲跌、三大法人、融資融券、當沖佔比；"
-        "若「主力_擷取狀態」為 ok，解讀主力買賣超與佔成交量\n"
-        "2. 近期新聞與事件：僅根據上方新聞內容，"
-        "整理與該股相關的利多/利空/中性因素\n"
-        "3. 籌碼與新聞交叉對照：說明法人/主力/融資券方向是否與新聞敘事一致或背離\n"
-        "4. 短線情境推演（下一個交易日）：列出 2～3 種可能情境"
-        "（例如延續賣壓、震盪洗籌、利空出盡反彈），"
-        "每種須寫明「觸發條件」與「可觀察訊號」，不可寫成保證漲跌或目標價\n"
-        "5. 次日觀察重點：3～5 個具體觀察項（如外資是否轉買、融券變化、"
-        "當沖占比、是否有新公告）\n"
-        "6. 資料來源（CSV 檔名）\n\n"
-        "流程與輸出要求：\n"
-        "- 必須先讀 CSV 再分析；新聞只能引用上方內容，不可臆造\n"
-        "- 籌碼數字必須與 CSV 一致；完成初稿後自我檢查再輸出最終版\n"
-        "- 不提供明確買賣建議或保證獲利；結尾加一句免責聲明\n"
-        "- 完整報告必須印在 stdout，不要只寫入檔案\n"
-        "- 不要加「工作摘要」、「本次工作摘要」或工具操作說明\n"
-        "- 不要寫「跨股票對照」章節（僅單檔）\n"
+    suffix = build_single_stock_analysis_prompt_suffix(
+        stock_name=stock_name,
+        stock_id=stock_id,
+        csv_path=str(csv_path),
+        news_section=news_section,
     )
+    return f"使用者請求：{user_prompt}\n\n{suffix}\n"
 
 
 def build_multi_stock_deep_prompt(user_prompt: str, csv_path: Path) -> str:
@@ -749,6 +731,10 @@ class ChatWindow(QMainWindow):
                 if artifacts.raw_txt:
                     lines.append(f"原始資料：{artifacts.raw_txt}")
                 lines.append(f"Markdown：{artifacts.summary_md}")
+                if artifacts.summary_html:
+                    lines.append(f"HTML：{artifacts.summary_html}")
+                    html_uri = artifacts.summary_html.resolve().as_uri()
+                    lines.append(f"HTML 連結：{html_uri}")
                 if artifacts.summary_pdf:
                     lines.append(f"PDF：{artifacts.summary_pdf}")
                     self._set_latest_podcast_pdf(artifacts.summary_pdf)
@@ -756,7 +742,8 @@ class ChatWindow(QMainWindow):
                     lines.append(f"PDF 連結：{pdf_uri}")
                 else:
                     self._set_latest_podcast_pdf(None)
-                    lines.append("PDF：未產生（請確認 fpdf2 與中文字型）")
+                    if not artifacts.summary_html:
+                        lines.append("PDF：未產生（請確認 fpdf2 與中文字型）")
                 self._append_message("system", "\n".join(lines))
                 if teaser:
                     self._append_message("assistant", teaser)

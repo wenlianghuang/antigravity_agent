@@ -65,9 +65,39 @@ Pivot 改用 Podscripts 逐字稿，跳過 Whisper
 
 ---
 
+# 每日自動 pipeline（22:00 / 晚上 10:00 launchd）
+
+股號清單：`.agents/skills/daily-stock-pipeline/watchlist.txt`  
+流程：逐檔 `stock-report` → `report-gate`（失敗即停止整批）
+
+```bash
+# 預覽股號
+uv run --extra ui --extra stock python main.py daily-stock --dry-run
+
+# 手動跑一次
+uv run --extra ui --extra stock python main.py daily-stock --once
+
+# 安裝每天 22:00 排程
+bash launchd/install.sh
+```
+
+---
+
 # CLI（不加 Chat UI）
 
 ```bash
+# 個股籌碼 CSV（輸出 reports/stock/{交易日}/tw_stock_{代碼}.csv）
+uv run --extra stock python main.py stock-report --stocks 2409
+uv run --extra stock python main.py stock-report --stocks 2409 --date 2026-07-02
+uv run --extra stock python main.py stock-report --stocks 2330,2454
+uv run --extra stock python main.py stock-report --stocks 2409 --skip-major
+uv run --extra stock python main.py stock-report
+# 最後一行：未指定 --stocks 時讀 .agents/skills/tw-stock-report/watchlist.txt
+
+# Daily stock pipeline（逐檔 stock → gate）
+uv run --extra ui --extra stock python main.py daily-stock --dry-run
+uv run --extra ui --extra stock python main.py daily-stock --once
+
 # Report Gate（需先有 CSV）
 uv run --extra ui --extra stock python main.py report-gate -- 2409
 uv run --extra ui --extra stock python main.py report-gate -- 2409 --date 2026-07-02
@@ -91,7 +121,8 @@ uv run --extra tech python main.py tech-news -- --force
 
 輸出目錄：
 - `reports/stock/{交易日}/tw_stock_{代碼}.csv`（籌碼資料）
-- `reports/stock/{交易日}/tw_stock_{代碼}.md`、`.pdf`（agy 分析；Report Gate 或 chat UI 背景產生）
+- `reports/stock/{交易日}/tw_stock_{代碼}.md`、`.pdf`（前段：CSV 籌碼表格；後段：agy 文字分析 + 新聞表格）
 - `reports/stock/{交易日}/tw_stock_{代碼}.gate.log`（Report Gate 每輪驗證紀錄）
 - `reports/stock/{交易日}/tw_stock_{代碼}.gate.rounds/`（各輪 prompt / 正文 / 驗證，含 `index.md` 比較索引）
+- `reports/stock/.pipeline_logs/YYYY-MM-DD.log`（daily-stock pipeline 紀錄）
 - `reports/journal/`、`reports/pivot/`、`reports/us-tech/`（其他 skill）

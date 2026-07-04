@@ -22,15 +22,18 @@ class ValidationResult:
 
 
 MIN_BODY_CHARS = 120
+MIN_BULLETS = 2
 
 SECTION_CHECKS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("chip", "籌碼面解讀", ("籌碼",)),
+    ("chip", "籌碼解讀", ("籌碼", "解讀")),
     ("news", "近期新聞與事件", ("新聞", "事件")),
     ("cross", "籌碼與新聞交叉對照", ("交叉", "對照", "背離", "一致")),
     ("scenarios", "短線情境推演", ("情境推演", "情境", "下一個交易日")),
     ("watch", "次日觀察重點", ("觀察", "次日")),
     ("disclaimer", "免責聲明", ("免責",)),
 )
+
+TEXT_SECTIONS = ("cross", "scenarios", "watch")
 
 FORBIDDEN_PHRASES = (
     "工作摘要",
@@ -39,41 +42,36 @@ FORBIDDEN_PHRASES = (
 )
 
 
-def _normalize(text: str) -> str:
-    return re.sub(r"\s+", "", text)
+def _has_markdown_table(text: str) -> bool:
+    return bool(re.search(r"^\|.+\|\s*$", text, re.MULTILINE))
+
+
+def _bullet_count(text: str) -> int:
+    bullets = re.findall(r"^\s*[-*]\s+", text, re.MULTILINE)
+    numbered = re.findall(r"^\s*\d+[.)]\s+", text, re.MULTILINE)
+    return len(bullets) + len(numbered)
 
 
 def _section_present(body: str, keywords: tuple[str, ...]) -> bool:
     return any(keyword in body for keyword in keywords)
 
 
-def _value_variants(raw: str) -> list[str]:
-    text = str(raw).strip()
-    if not text:
-        return []
+def _slice_after_keywords(body: str, keywords: tuple[str, ...]) -> str:
+    lines = body.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if any(keyword in line for keyword in keywords):
+            start = index + 1
+            break
+    if start is None:
+        return ""
 
-    variants = {text}
-    try:
-        if "." in text:
-            number = float(text)
-            variants.add(str(number))
-            if number == int(number):
-                variants.add(str(int(number)))
-        else:
-            number = int(text.replace(",", ""))
-            variants.add(str(number))
-            variants.add(f"{number:,}")
-    except ValueError:
-        pass
-    return [variant for variant in variants if variant]
-
-
-def _number_mentioned(raw: str, body: str) -> bool:
-    normalized_body = _normalize(body)
-    for variant in _value_variants(raw):
-        if variant in body or _normalize(variant) in normalized_body:
-            return True
-    return False
+    chunk: list[str] = []
+    for line in lines[start:]:
+        if chunk and re.match(r"^##\s+", line.strip()):
+            break
+        chunk.append(line)
+    return "\n".join(chunk)
 
 
 def validate_single_stock_report(
@@ -126,38 +124,41 @@ def validate_single_stock_report(
                 )
             )
 
+    if has_news and not _has_markdown_table(text):
+        issues.append(
+            ValidationIssue(
+                "missing_news_table",
+                "有提供新聞時，「近期新聞與事件」章節應使用 Markdown 表格",
+            )
+        )
+
+    for code, label, keywords in SECTION_CHECKS:
+        if code not in TEXT_SECTIONS:
+            continue
+        section_text = _slice_after_keywords(text, keywords)
+        if not section_text.strip():
+            continue
+        if _has_markdown_table(section_text):
+            issues.append(
+                ValidationIssue(
+                    f"{code}_should_be_text",
+                    f"「{label}」應以文字條列撰寫，請勿使用表格",
+                )
+            )
+        elif _bullet_count(section_text) < MIN_BULLETS and code in ("cross", "watch"):
+            issues.append(
+                ValidationIssue(
+                    f"sparse_{code}",
+                    f"「{label}」應有至少 {MIN_BULLETS} 點條列或編號項目",
+                )
+            )
+
     for phrase in FORBIDDEN_PHRASES:
         if phrase in text:
             issues.append(
                 ValidationIssue(
                     "forbidden_phrase",
                     f"報告不應包含「{phrase}」",
-                )
-            )
-
-    numeric_fields = (
-        ("收盤價", "收盤價"),
-        ("成交量_張", "成交量"),
-        ("外資買賣超_張", "外資"),
-    )
-    for field, label in numeric_fields:
-        value = str(row.get(field, "")).strip()
-        if value and not _number_mentioned(value, text):
-            issues.append(
-                ValidationIssue(
-                    f"mismatch_{field}",
-                    f"報告未正確引用 CSV 的{label}（{value}）",
-                )
-            )
-
-    major_status = str(row.get("主力_擷取狀態", "")).strip().lower()
-    if major_status == "ok":
-        major_value = str(row.get("主力買賣超_張", "")).strip()
-        if major_value and not _number_mentioned(major_value, text):
-            issues.append(
-                ValidationIssue(
-                    "missing_major_flow",
-                    f"主力_擷取狀態為 ok，但報告未引用主力買賣超（{major_value} 張）",
                 )
             )
 

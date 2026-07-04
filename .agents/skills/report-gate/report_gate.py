@@ -109,6 +109,9 @@ def build_initial_prompt(
     news_text: str | None,
     user_prompt: str,
 ) -> str:
+    _ensure_import_paths()
+    from stock_prompts import build_single_stock_analysis_prompt_suffix
+
     stock_id = str(row.get("代碼", "")).strip()
     stock_name = str(row.get("名稱", stock_id)).strip()
     if news_text:
@@ -120,33 +123,13 @@ def build_initial_prompt(
         news_section = (
             "近期新聞：未取得（請僅依 CSV 籌碼分析，並註明缺少新聞來源）。\n"
         )
-    return (
-        f"使用者請求：{user_prompt}\n\n"
-        f"這是「單檔個股」深度報告任務：{stock_name}（{stock_id}）。\n"
-        f"請先讀取 CSV 籌碼資料，並結合下方新聞內容分析。\n"
-        f"將完整報告正文直接輸出到 stdout（Markdown）。\n\n"
-        f"CSV 路徑：{csv_path}\n\n"
-        f"{news_section}\n"
-        "報告須包含：\n"
-        "1. 籌碼面解讀：收盤價與漲跌、三大法人、融資融券、當沖佔比；"
-        "若「主力_擷取狀態」為 ok，解讀主力買賣超與佔成交量\n"
-        "2. 近期新聞與事件：僅根據上方新聞內容，"
-        "整理與該股相關的利多/利空/中性因素\n"
-        "3. 籌碼與新聞交叉對照：說明法人/主力/融資券方向是否與新聞敘事一致或背離\n"
-        "4. 短線情境推演（下一個交易日）：列出 2～3 種可能情境"
-        "（例如延續賣壓、震盪洗籌、利空出盡反彈），"
-        "每種須寫明「觸發條件」與「可觀察訊號」，不可寫成保證漲跌或目標價\n"
-        "5. 次日觀察重點：3～5 個具體觀察項（如外資是否轉買、融券變化、"
-        "當沖占比、是否有新公告）\n"
-        "6. 資料來源（CSV 檔名）\n\n"
-        "流程與輸出要求：\n"
-        "- 必須先讀 CSV 再分析；新聞只能引用上方內容，不可臆造\n"
-        "- 籌碼數字必須與 CSV 一致；完成初稿後自我檢查再輸出最終版\n"
-        "- 結尾必須加一句免責聲明\n"
-        "- 完整報告必須印在 stdout，不要只寫入檔案\n"
-        "- 不要加「工作摘要」、「本次工作摘要」或工具操作說明\n"
-        "- 不要寫「跨股票對照」章節（僅單檔）\n"
+    suffix = build_single_stock_analysis_prompt_suffix(
+        stock_name=stock_name,
+        stock_id=stock_id,
+        csv_path=str(csv_path),
+        news_section=news_section,
     )
+    return f"使用者請求：{user_prompt}\n\n{suffix}\n"
 
 
 def build_fix_prompt(
@@ -167,7 +150,9 @@ def build_fix_prompt(
         f"CSV 路徑：{csv_path}\n"
         f"新聞狀態：{news_note}\n\n"
         "修正要求：\n"
-        "- 數字必須與 CSV 完全一致\n"
+        "- 籌碼數字由系統表格自動產生，正文勿重複列數字\n"
+        "- 僅「近期新聞與事件」使用 Markdown 表格\n"
+        "- 交叉對照、情境推演、次日觀察請用**文字條列**，不要用表格\n"
         "- 補齊缺少的章節與免責聲明\n"
         "- 不可臆造新聞；僅能引用系統提供的新聞或註明缺少新聞\n"
         "- 不要加工作摘要或工具操作說明\n\n"

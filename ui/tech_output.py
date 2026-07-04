@@ -14,11 +14,13 @@ class TechReportArtifacts:
     raw_txt: Path | None
     summary_md: Path | None
     summary_pdf: Path | None
+    summary_html: Path | None
 
 
 RAW_PATH_RE = re.compile(r"原始資料：\s*(.+)")
 SUMMARY_MD_PATH_RE = re.compile(r"摘要 Markdown：\s*(.+)")
-SUMMARY_PDF_PATH_RE = re.compile(r"摘要 PDF：\s*(.+)")
+SUMMARY_PDF_PATH_RE = re.compile(r"(?:Slide PDF|摘要 PDF)：\s*(.+)")
+SUMMARY_HTML_PATH_RE = re.compile(r"Slide HTML：\s*(.+)")
 
 
 def extract_tech_artifacts(output: str) -> TechReportArtifacts:
@@ -26,6 +28,7 @@ def extract_tech_artifacts(output: str) -> TechReportArtifacts:
         raw_txt=_last_match_path(output, RAW_PATH_RE),
         summary_md=_last_match_path(output, SUMMARY_MD_PATH_RE),
         summary_pdf=_last_match_path(output, SUMMARY_PDF_PATH_RE),
+        summary_html=_last_match_path(output, SUMMARY_HTML_PATH_RE),
     )
 
 
@@ -112,6 +115,9 @@ def tech_progress_status(chunk: str, *, current: str) -> str:
         ("抓取指數快照", "抓取指數快照…"),
         ("抓取 RSS", chunk.strip().splitlines()[-1] if chunk.strip() else current),
         ("agy 產生", "agy 產生市場日報中…"),
+        ("US Tech Gate Round", "agy 驗證閉環中…"),
+        ("產生 slide PDF", "產生 slide PDF…"),
+        ("產生 slide HTML", "產生 slide HTML…"),
         ("去重後共", chunk.strip().splitlines()[-1] if chunk.strip() else current),
     ]
     for needle, label in checks:

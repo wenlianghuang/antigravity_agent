@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""US tech news pipeline: free RSS → index snapshot → agy zh-TW report → Markdown / PDF."""
+"""US tech news pipeline: free RSS → index snapshot → agy zh-TW report → Markdown / slide PDF."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,13 @@ from typing import Any
 from urllib.parse import urlparse
 
 import requests
+
+from slide_html import write_summary_slides_html
+from slide_pdf import write_summary_slides_pdf
+from validate_tech_report import ValidationResult, normalize_slide_body, validate_tech_report
+
+MAX_ROUNDS_DEFAULT = 2
+AGY_TIMEOUT_SEC = 900
 
 USER_AGENT = "Mozilla/5.0 (compatible; antigravity-agent/us-tech-news)"
 CONFIG_PATH = Path(__file__).with_name("feeds.json")
@@ -295,6 +303,10 @@ def artifact_paths(output_dir: Path, date_str: str) -> dict[str, Path]:
         "raw_txt": output_dir / f"{prefix}_raw.txt",
         "summary_md": output_dir / f"{prefix}_summary.md",
         "summary_pdf": output_dir / f"{prefix}_summary.pdf",
+        "summary_html": output_dir / f"{prefix}_summary.html",
+        "assets_dir": output_dir / f"{prefix}_assets",
+        "gate_log": output_dir / f"{prefix}.gate.log",
+        "gate_rounds_dir": output_dir / f"{prefix}.gate.rounds",
     }
 
 
@@ -366,42 +378,75 @@ def build_agy_prompt(date_str: str, raw_path: Path, indices: list[IndexSnapshot]
     index_lines = "\n".join(f"- {snap.format_line()}" for snap in indices)
     return (
         f"請讀取以下美股科技新聞彙整檔案，"
-        f"撰寫繁體中文（台灣用語）Markdown 市場日報，"
-        f"並將完整報告正文直接輸出到 stdout（Markdown）。\n\n"
+        f"撰寫繁體中文（台灣用語）簡報用分析內容，"
+        f"並將完整正文直接輸出到 stdout（Markdown）。\n\n"
         f"報告日期：{date_str}\n"
         f"原始資料路徑：{raw_path}\n\n"
         f"指數快照（請在報告中引用，勿臆測數字）：\n{index_lines}\n\n"
-        "報告須包含：\n"
+        "輸出格式（每個主題一頁 slide，以單獨一行的 --- 分隔）：\n"
         "## 市場概況\n"
+        "- 重點 bullet\n"
+        "---\n"
         "## 那斯達克與費城半導體指數解讀\n"
+        "- 重點 bullet\n"
+        "---\n"
         "## 半導體與 AI 基建\n"
+        "- 重點 bullet\n"
+        "---\n"
         "## 大型科技動態\n"
+        "- 重點 bullet\n"
+        "---\n"
         "## 跨主題連動分析\n"
+        "- 重點 bullet\n"
+        "---\n"
         "## 值得後續關注\n"
-        "## 新聞來源\n\n"
+        "- 重點 bullet\n"
+        "---\n"
+        "## 新聞來源\n"
+        "- 標題（來源 feed）\n\n"
         "要求：\n"
         "- 必須先讀取原始資料檔再分析，不可臆測未收錄的新聞\n"
+        "- 每頁 slide 以 ## 標題開頭，正文用 - bullet 列點（每點 1～2 句）\n"
         "- 僅根據原始資料中的新聞與指數，客觀中立，不提供買賣建議\n"
         "- 若某主題在原始資料中資訊不足，請明確說明\n"
         "- 完成初稿後自我檢查：指數數字、新聞事實是否與原始資料一致，"
         "修正後再輸出最終版\n"
         "- 完整報告必須印在 stdout，不要只寫入檔案\n"
         "- 不要加「工作摘要」或工具操作說明\n"
-        "- 「新聞來源」章節列出實際引用的新聞標題與來源 feed\n"
+        "- 「新聞來源」slide 列出實際引用的新聞標題與來源 feed\n"
     )
 
 
-def summarize_agy(
+def build_fix_prompt(
     date_str: str,
     raw_path: Path,
     indices: list[IndexSnapshot],
-    *,
-    timeout_sec: int = 900,
+    previous_body: str,
+    validation: ValidationResult,
 ) -> str:
+    index_lines = "\n".join(f"- {snap.format_line()}" for snap in indices)
+    issues = "\n".join(f"- {line}" for line in validation.summary_lines())
+    return (
+        f"上一版美股科技市場日報（{date_str}）未通過自動驗證。\n"
+        f"請依下列問題修正後，輸出完整新版 slide 正文到 stdout（Markdown）。\n\n"
+        f"驗證問題：\n{issues}\n\n"
+        f"報告日期：{date_str}\n"
+        f"原始資料路徑：{raw_path}\n\n"
+        f"指數快照（數字必須完全一致，勿臆測）：\n{index_lines}\n\n"
+        "修正要求：\n"
+        "- 保留 7 個 slide 主題，以單獨一行的 --- 分隔\n"
+        "- 每頁以 ## 標題開頭，正文用 - bullet 列點\n"
+        "- 指數收盤價與漲跌幅必須與上方快照一致\n"
+        "- 「新聞來源」須引用原始資料中的真實新聞標題與 feed\n"
+        "- 不可提供買賣建議；不要加工作摘要\n\n"
+        "上一版全文：\n"
+        f"{previous_body.strip()}\n"
+    )
+
+
+def run_agy(prompt: str, *, timeout_sec: int = AGY_TIMEOUT_SEC) -> tuple[str, int]:
     agy_bin = resolve_agy_bin()
-    prompt = build_agy_prompt(date_str, raw_path, indices)
-    print("agy 產生繁體中文市場日報…", file=sys.stderr)
-    _progress("agy 產生市場日報中…")
+    clean_agy_output, agy_output_usable = _load_agy_helpers()
     try:
         result = subprocess.run(
             [
@@ -420,12 +465,311 @@ def summarize_agy(
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"agy 逾時（>{timeout_sec}s）") from exc
 
-    clean_agy_output, agy_output_usable = _load_agy_helpers()
-    summary = clean_agy_output(result.stdout or result.stderr or "")
-    if not agy_output_usable(summary):
-        detail = summary[:200] if summary else "(空)"
-        raise RuntimeError(f"agy 摘要失敗（exit {result.returncode}）：{detail}")
-    return summary
+    body = clean_agy_output(result.stdout or result.stderr or "")
+    if not agy_output_usable(body):
+        detail = body[:200] if body else "(空)"
+        raise RuntimeError(f"agy 輸出不可用（exit {result.returncode}）：{detail}")
+    return body, result.returncode
+
+
+def round_artifact_paths(gate_rounds_dir: Path, round_no: int) -> dict[str, Path]:
+    base = gate_rounds_dir / f"r{round_no:02d}"
+    return {
+        "prompt": base.with_suffix(".prompt.txt"),
+        "body": base.with_suffix(".body.md"),
+        "validation": base.with_suffix(".validation.json"),
+    }
+
+
+def write_round_artifacts(
+    gate_rounds_dir: Path,
+    round_no: int,
+    *,
+    prompt: str,
+    body: str,
+    validation: ValidationResult,
+    agy_exit_code: int,
+    duration_sec: float,
+) -> dict[str, Path]:
+    paths = round_artifact_paths(gate_rounds_dir, round_no)
+    for path in paths.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    paths["prompt"].write_text(prompt.strip() + "\n", encoding="utf-8")
+    paths["body"].write_text(body.strip() + "\n", encoding="utf-8")
+    paths["validation"].write_text(
+        json.dumps(
+            {
+                "round": round_no,
+                "passed": validation.passed,
+                "agy_exit_code": agy_exit_code,
+                "duration_sec": round(duration_sec, 2),
+                "issues": [
+                    {"code": issue.code, "message": issue.message}
+                    for issue in validation.issues
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return paths
+
+
+def write_rounds_index(
+    gate_rounds_dir: Path,
+    date_str: str,
+    round_summaries: list[dict[str, Any]],
+    *,
+    final_passed: bool,
+) -> Path:
+    gate_rounds_dir.mkdir(parents=True, exist_ok=True)
+    index_path = gate_rounds_dir / "index.md"
+    lines = [
+        f"# US Tech Gate 各輪比較 — {date_str}",
+        "",
+        f"- **產生時間：** {datetime.now().isoformat(timespec='seconds')}",
+        f"- **最終結果：** {'PASS' if final_passed else 'FAIL'}",
+        "",
+        "## 輪次摘要",
+        "",
+        "| 輪次 | 結果 | 耗時 (s) | 問題數 | 檔案 |",
+        "|------|------|----------|--------|------|",
+    ]
+    for summary in round_summaries:
+        round_no = summary["round"]
+        rel = f"r{round_no:02d}"
+        status = "PASS" if summary["passed"] else "FAIL"
+        lines.append(
+            f"| {round_no} | {status} | {summary['duration_sec']:.1f} | "
+            f"{len(summary['issues'])} | "
+            f"[正文]({rel}.body.md) · [prompt]({rel}.prompt.txt) · "
+            f"[驗證]({rel}.validation.json) |"
+        )
+    lines.extend(["", "## 各輪驗證問題", ""])
+    for summary in round_summaries:
+        round_no = summary["round"]
+        lines.append(f"### Round {round_no} — {'PASS' if summary['passed'] else 'FAIL'}")
+        if summary["issues"]:
+            for issue in summary["issues"]:
+                lines.append(f"- {issue}")
+        else:
+            lines.append("- （無）")
+        lines.append("")
+    index_path.write_text("\n".join(lines), encoding="utf-8")
+    return index_path
+
+
+def append_gate_log(log_path: Path, entry: dict[str, Any]) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _print_validation(validation: ValidationResult, *, round_no: int) -> None:
+    if validation.passed:
+        print(f"Round {round_no}: PASS", file=sys.stderr)
+        return
+    print(f"Round {round_no}: FAIL", file=sys.stderr)
+    for line in validation.summary_lines():
+        print(f"  - {line}", file=sys.stderr)
+
+
+def extract_body_from_saved_md(md_path: Path) -> str:
+    text = md_path.read_text(encoding="utf-8")
+    marker = "\n---\n\n"
+    if marker in text:
+        return text.split(marker, 1)[1].strip()
+    return text.strip()
+
+
+def load_indices_items_from_raw(raw_json_path: Path) -> tuple[list[IndexSnapshot], list[NewsItem]]:
+    payload = json.loads(raw_json_path.read_text(encoding="utf-8"))
+    indices = [
+        IndexSnapshot(
+            symbol=str(item["symbol"]),
+            name=str(item["name"]),
+            price=item.get("price"),
+            previous_close=item.get("previous_close"),
+            change_pct=item.get("change_pct"),
+            currency="USD",
+            market_time=str(item.get("market_time", "")),
+        )
+        for item in payload.get("indices", [])
+    ]
+    items = [
+        NewsItem(
+            feed_id=str(item["feed_id"]),
+            feed_name=str(item["feed_name"]),
+            category=str(item["category"]),
+            title=str(item["title"]),
+            link=str(item.get("link", "")),
+            published=datetime.now(),
+            summary=str(item.get("summary", "")),
+        )
+        for item in payload.get("items", [])
+    ]
+    return indices, items
+
+
+def render_slide_artifacts(
+    paths: dict[str, Path],
+    *,
+    date_str: str,
+    indices: list[IndexSnapshot],
+    items: list[NewsItem],
+    feed_count: int,
+    summary_body: str,
+    skip_pdf: bool,
+    skip_html: bool,
+) -> int:
+    body = normalize_slide_body(summary_body)
+    slide_kwargs = dict(
+        date_str=date_str,
+        indices=indices,
+        items=items,
+        feed_count=feed_count,
+        agy_body=body,
+        assets_dir=paths["assets_dir"],
+    )
+    exit_code = 0
+
+    if not skip_html:
+        _progress("產生 slide HTML…")
+        if write_summary_slides_html(paths["summary_html"], **slide_kwargs):
+            print(f"Slide HTML：{paths['summary_html']}")
+        else:
+            print("警告：slide HTML 未產生", file=sys.stderr)
+            exit_code = 1
+
+    if not skip_pdf:
+        _progress("產生 slide PDF…")
+        if write_summary_slides_pdf(paths["summary_pdf"], **slide_kwargs):
+            print(f"Slide PDF：{paths['summary_pdf']}")
+        else:
+            print(
+                "警告：slide PDF 未產生（請確認 fpdf2、matplotlib 與中文字型）",
+                file=sys.stderr,
+            )
+            exit_code = 1
+
+    return exit_code
+
+
+def run_summary_gate(
+    date_str: str,
+    raw_path: Path,
+    indices: list[IndexSnapshot],
+    items: list[NewsItem],
+    *,
+    max_rounds: int,
+    gate_log_path: Path,
+    gate_rounds_dir: Path,
+) -> tuple[str, bool]:
+    body = ""
+    validation = ValidationResult(passed=False)
+    round_summaries: list[dict[str, Any]] = []
+
+    for round_no in range(1, max_rounds + 1):
+        round_started = time.time()
+        print(f"\n=== US Tech Gate Round {round_no}/{max_rounds} ===", file=sys.stderr)
+        _progress(f"agy 市場日報第 {round_no}/{max_rounds} 輪…")
+
+        if round_no == 1:
+            prompt = build_agy_prompt(date_str, raw_path, indices)
+        else:
+            prompt = build_fix_prompt(
+                date_str, raw_path, indices, body, validation
+            )
+
+        body, agy_exit = run_agy(prompt)
+        body = normalize_slide_body(body)
+        validation = validate_tech_report(body, indices=indices, items=items)
+        duration = time.time() - round_started
+
+        artifact_paths_written = write_round_artifacts(
+            gate_rounds_dir,
+            round_no,
+            prompt=prompt,
+            body=body,
+            validation=validation,
+            agy_exit_code=agy_exit,
+            duration_sec=duration,
+        )
+        issue_lines = validation.summary_lines()
+        round_summaries.append(
+            {
+                "round": round_no,
+                "passed": validation.passed,
+                "duration_sec": duration,
+                "issues": issue_lines,
+            }
+        )
+        append_gate_log(
+            gate_log_path,
+            {
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "report_date": date_str,
+                "round": round_no,
+                "passed": validation.passed,
+                "agy_exit_code": agy_exit,
+                "duration_sec": round(duration, 2),
+                "issues": issue_lines,
+                "prompt_path": str(artifact_paths_written["prompt"]),
+                "body_path": str(artifact_paths_written["body"]),
+                "validation_path": str(artifact_paths_written["validation"]),
+            },
+        )
+        _print_validation(validation, round_no=round_no)
+        print(f"  正文: {artifact_paths_written['body']}", file=sys.stderr)
+
+        if validation.passed:
+            write_rounds_index(
+                gate_rounds_dir,
+                date_str,
+                round_summaries,
+                final_passed=True,
+            )
+            print(f"驗證通過（第 {round_no} 輪）", file=sys.stderr)
+            return body, True
+
+    write_rounds_index(
+        gate_rounds_dir,
+        date_str,
+        round_summaries,
+        final_passed=False,
+    )
+    return body, False
+
+
+def summarize_agy(
+    date_str: str,
+    raw_path: Path,
+    indices: list[IndexSnapshot],
+    items: list[NewsItem],
+    *,
+    max_rounds: int,
+    gate_log_path: Path,
+    gate_rounds_dir: Path,
+) -> str:
+    print("agy 產生繁體中文市場日報（含驗證閉環）…", file=sys.stderr)
+    body, passed = run_summary_gate(
+        date_str,
+        raw_path,
+        indices,
+        items,
+        max_rounds=max_rounds,
+        gate_log_path=gate_log_path,
+        gate_rounds_dir=gate_rounds_dir,
+    )
+    if not passed:
+        raise RuntimeError(
+            f"已達最大輪數 {max_rounds}，報告仍未通過驗證。"
+            f"詳見 {gate_rounds_dir} 與 {gate_log_path}"
+        )
+    return body
 
 
 def write_summary_markdown(
@@ -448,79 +792,6 @@ def write_summary_markdown(
         f"{body.strip()}\n"
     )
     path.write_text(content, encoding="utf-8")
-
-
-def _find_cjk_font() -> tuple[Path, int] | None:
-    candidates: list[tuple[Path, int]] = [
-        (Path("/Library/Fonts/Arial Unicode.ttf"), 0),
-        (Path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"), 0),
-        (Path("/System/Library/Fonts/Supplemental/Songti.ttc"), 0),
-        (Path("/System/Library/Fonts/PingFang.ttc"), 0),
-    ]
-    for path, index in candidates:
-        if path.exists():
-            return path, index
-    return None
-
-
-def plain_text_line(line: str) -> str:
-    text = line.rstrip()
-    if not text.strip():
-        return ""
-    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
-    text = re.sub(r"`([^`]+)`", r"\1", text)
-    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
-    text = re.sub(r"\*([^*]+)\*", r"\1", text)
-    text = text.replace("---", "—")
-    heading = re.match(r"^(#{1,6})\s+(.*)$", text)
-    if heading:
-        level = len(heading.group(1))
-        prefix = " " * (level - 1) * 2
-        return f"{prefix}{heading.group(2).strip()}"
-    bullet = re.match(r"^(\s*)[*\-]\s+(.*)$", text)
-    if bullet:
-        indent = "  " * (len(bullet.group(1)) // 2 + 1)
-        return f"{indent}• {bullet.group(2).strip()}"
-    return text.strip()
-
-
-def write_summary_pdf(path: Path, *, date_str: str, body: str) -> bool:
-    font_info = _find_cjk_font()
-    if not font_info:
-        print("警告：找不到繁中字型，略過 PDF", file=sys.stderr)
-        return False
-    try:
-        from fpdf import FPDF
-        from fpdf.enums import XPos, YPos
-    except ImportError:
-        print("警告：未安裝 fpdf2，略過 PDF", file=sys.stderr)
-        return False
-
-    def write_line(pdf: FPDF, text: str, *, size: int, line_height: float) -> None:
-        pdf.set_font("CJK", size=size)
-        pdf.multi_cell(
-            pdf.epw,
-            line_height,
-            text if text else " ",
-            new_x=XPos.LMARGIN,
-            new_y=YPos.NEXT,
-        )
-
-    font_path, collection_index = font_info
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pdf = FPDF()
-    pdf.set_auto_page_break(auto=True, margin=15)
-    pdf.set_margins(15, 15, 15)
-    pdf.add_page()
-    pdf.add_font("CJK", "", str(font_path), collection_font_number=collection_index)
-    write_line(pdf, "美股科技市場日報", size=14, line_height=8)
-    pdf.ln(2)
-    write_line(pdf, f"報告日期：{date_str}", size=10, line_height=6)
-    pdf.ln(2)
-    for line in body.strip().splitlines():
-        write_line(pdf, plain_text_line(line), size=11, line_height=6)
-    pdf.output(str(path))
-    return True
 
 
 def load_state(state_path: Path) -> set[str]:
@@ -547,12 +818,18 @@ def save_state(state_path: Path, dates: set[str]) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="美股科技 RSS → agy 繁中市場日報（Markdown / PDF）",
+        description="美股科技 RSS → agy 繁中市場日報（Markdown / slide PDF）",
     )
     parser.add_argument("--date", help="報告日期 YYYY-MM-DD（預設今天）")
     parser.add_argument("--force", action="store_true", help="強制重新產生")
     parser.add_argument("--skip-summary", action="store_true", help="只抓 RSS，不跑 agy")
-    parser.add_argument("--skip-pdf", action="store_true", help="不產生 PDF")
+    parser.add_argument("--skip-pdf", action="store_true", help="不產生 slide PDF")
+    parser.add_argument("--skip-html", action="store_true", help="不產生 slide HTML")
+    parser.add_argument(
+        "--render-slides",
+        action="store_true",
+        help="從既有 summary.md + raw.json 重新產生 PDF / HTML（不抓 RSS、不跑 agy）",
+    )
     parser.add_argument(
         "--hours",
         type=int,
@@ -569,6 +846,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         type=Path,
         help="輸出目錄（預設 reports/us-tech）",
+    )
+    parser.add_argument(
+        "--max-rounds",
+        type=int,
+        default=MAX_ROUNDS_DEFAULT,
+        help=f"agy 驗證閉環最大輪數（預設 {MAX_ROUNDS_DEFAULT}）",
+    )
+    parser.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="只驗證既有 summary.md，不呼叫 agy",
     )
     return parser
 
@@ -590,6 +878,41 @@ def main(argv: list[str] | None = None) -> int:
     state_path = output_dir / "state.json"
     processed = load_state(state_path)
 
+    if args.validate_only:
+        if not paths["summary_md"].exists():
+            print(f"ERROR: 找不到既有報告 {paths['summary_md']}", file=sys.stderr)
+            return 1
+        if not paths["raw_json"].exists():
+            print(f"ERROR: 找不到原始資料 {paths['raw_json']}", file=sys.stderr)
+            return 1
+        indices, items = load_indices_items_from_raw(paths["raw_json"])
+        body = normalize_slide_body(extract_body_from_saved_md(paths["summary_md"]))
+        validation = validate_tech_report(body, indices=indices, items=items)
+        _print_validation(validation, round_no=0)
+        return 0 if validation.passed else 1
+
+    if args.render_slides:
+        if not paths["summary_md"].exists():
+            print(f"ERROR: 找不到既有報告 {paths['summary_md']}", file=sys.stderr)
+            return 1
+        if not paths["raw_json"].exists():
+            print(f"ERROR: 找不到原始資料 {paths['raw_json']}", file=sys.stderr)
+            return 1
+        indices, items = load_indices_items_from_raw(paths["raw_json"])
+        summary_body = extract_body_from_saved_md(paths["summary_md"])
+        feed_count = len({item.feed_id for item in items})
+        print(f"重新渲染 slide（{date_str}）…", file=sys.stderr)
+        return render_slide_artifacts(
+            paths,
+            date_str=date_str,
+            indices=indices,
+            items=items,
+            feed_count=feed_count,
+            summary_body=summary_body,
+            skip_pdf=args.skip_pdf,
+            skip_html=args.skip_html,
+        )
+
     if (
         not args.force
         and date_str in processed
@@ -600,7 +923,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"原始資料：{paths['raw_txt']}")
         print(f"摘要 Markdown：{paths['summary_md']}")
         if paths["summary_pdf"].exists():
-            print(f"摘要 PDF：{paths['summary_pdf']}")
+            print(f"Slide PDF：{paths['summary_pdf']}")
+        if paths["summary_html"].exists():
+            print(f"Slide HTML：{paths['summary_html']}")
         return 0
 
     if not args.skip_summary:
@@ -671,9 +996,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        summary = summarize_agy(date_str, paths["raw_txt"], indices)
+        summary = summarize_agy(
+            date_str,
+            paths["raw_txt"],
+            indices,
+            items,
+            max_rounds=args.max_rounds,
+            gate_log_path=paths["gate_log"],
+            gate_rounds_dir=paths["gate_rounds_dir"],
+        )
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        print(f"Gate log: {paths['gate_log']}", file=sys.stderr)
+        print(f"各輪比較: {paths['gate_rounds_dir'] / 'index.md'}", file=sys.stderr)
         return 1
 
     write_summary_markdown(
@@ -685,10 +1020,21 @@ def main(argv: list[str] | None = None) -> int:
         model="agy",
     )
     print(f"摘要 Markdown：{paths['summary_md']}")
+    print(f"Gate log：{paths['gate_log']}")
+    print(f"各輪比較：{paths['gate_rounds_dir'] / 'index.md'}")
 
-    if not args.skip_pdf:
-        if write_summary_pdf(paths["summary_pdf"], date_str=date_str, body=summary):
-            print(f"摘要 PDF：{paths['summary_pdf']}")
+    render_code = render_slide_artifacts(
+        paths,
+        date_str=date_str,
+        indices=indices,
+        items=items,
+        feed_count=feeds_ok,
+        summary_body=summary,
+        skip_pdf=args.skip_pdf,
+        skip_html=args.skip_html,
+    )
+    if render_code != 0:
+        return render_code
 
     processed.add(date_str)
     save_state(state_path, processed)
