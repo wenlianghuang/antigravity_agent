@@ -371,4 +371,5 @@ def write_summary_artifacts(
     md_path, pdf_path = summary_paths_for_csv(csv_path)
     write_summary_markdown(md_path, csv_path, full_body, meta)
     pdf_ok = write_summary_pdf(pdf_path, csv_path, full_body, meta)
-    return md_path, pdf_path if pdf_ok else None
+    final_pdf = pdf_path if pdf_ok else None
+    return md_path, final_pdf

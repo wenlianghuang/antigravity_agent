@@ -79,10 +79,16 @@ def resolve_agy_bin() -> str:
     return found
 
 
+def _is_snapshot_stock_csv(path: Path) -> bool:
+    name = path.name
+    return name.startswith("tw_stock_") and name.endswith(".csv") and "_history" not in name
+
+
 def extract_report_paths(script_output: str) -> list[Path]:
     paths = [
         Path(match.group(1).strip())
         for match in REPORT_PATH_PATTERN.finditer(script_output)
+        if _is_snapshot_stock_csv(Path(match.group(1).strip()))
     ]
     if paths:
         return paths
@@ -99,7 +105,9 @@ def extract_report_paths(script_output: str) -> list[Path]:
         return []
 
     latest_dir = date_dirs[-1]
-    return sorted(latest_dir.glob("tw_stock_*.csv"))
+    return sorted(
+        path for path in latest_dir.glob("tw_stock_*.csv") if _is_snapshot_stock_csv(path)
+    )
 
 
 def extract_report_path(script_output: str) -> Path | None:
@@ -150,10 +158,12 @@ def build_single_stock_deep_prompt(
         news_section = (
             "近期新聞：未取得（請僅依 CSV 籌碼分析，並註明缺少新聞來源）。\n"
         )
+    history_path = csv_path.with_name(f"{csv_path.stem}_history.csv")
     suffix = build_single_stock_analysis_prompt_suffix(
         stock_name=stock_name,
         stock_id=stock_id,
         csv_path=str(csv_path),
+        history_csv_path=str(history_path) if history_path.exists() else None,
         news_section=news_section,
     )
     return f"使用者請求：{user_prompt}\n\n{suffix}\n"
@@ -201,8 +211,17 @@ def build_brief_stock_notice(csv_path: Path, csv_text: str) -> str:
         name = row.get("名稱", "")
         code = row.get("代碼", "")
         trade_date = row.get("日期", "")
+        history_path = csv_path.with_name(f"{csv_path.stem}_history.csv")
+        lookback = row.get("回看天數", "")
+        lookback_note = f"（回看 {lookback} 日）" if lookback else ""
+        history_note = (
+            f"\n歷史明細：{history_path}"
+            if history_path.exists()
+            else ""
+        )
         return (
-            f"{name}（{code}）{trade_date} 籌碼已寫入：{csv_path}\n"
+            f"{name}（{code}）{trade_date} 籌碼已寫入{lookback_note}：{csv_path}"
+            f"{history_note}\n"
             f"背景 agy 分析完成後將產生 {csv_path.stem}.md / .pdf。"
         )
     codes = "、".join(

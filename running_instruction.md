@@ -86,9 +86,10 @@ bash launchd/install.sh
 # CLI（不加 Chat UI）
 
 ```bash
-# 個股籌碼 CSV（輸出 reports/stock/{交易日}/tw_stock_{代碼}.csv）
+# 個股籌碼 CSV（輸出 reports/stock/{交易日}/tw_stock_{代碼}.csv + _history.csv）
 uv run --extra stock python main.py stock-report --stocks 2409
 uv run --extra stock python main.py stock-report --stocks 2409 --date 2026-07-02
+uv run --extra stock python main.py stock-report --stocks 2409 --lookback-days 10
 uv run --extra stock python main.py stock-report --stocks 2330,2454
 uv run --extra stock python main.py stock-report --stocks 2409 --skip-major
 uv run --extra stock python main.py stock-report
@@ -120,8 +121,9 @@ uv run --extra tech python main.py tech-news -- --force
 ```
 
 輸出目錄：
-- `reports/stock/{交易日}/tw_stock_{代碼}.csv`（籌碼資料）
-- `reports/stock/{交易日}/tw_stock_{代碼}.md`、`.pdf`（前段：CSV 籌碼表格；後段：agy 文字分析 + 新聞表格）
+- `reports/stock/{交易日}/tw_stock_{代碼}.csv`（當日快照 + 區間摘要）
+- `reports/stock/{交易日}/tw_stock_{代碼}_history.csv`（近 N 日逐日明細，預設 5 日）
+- `reports/stock/{交易日}/tw_stock_{代碼}.md`、`.pdf`（前段：當日/區間/歷史籌碼表格；後段：agy 文字分析 + 新聞表格）
 - `reports/stock/{交易日}/tw_stock_{代碼}.gate.log`（Report Gate 每輪驗證紀錄）
 - `reports/stock/{交易日}/tw_stock_{代碼}.gate.rounds/`（各輪 prompt / 正文 / 驗證，含 `index.md` 比較索引）
 - `reports/stock/.pipeline_logs/YYYY-MM-DD.log`（daily-stock pipeline 紀錄）

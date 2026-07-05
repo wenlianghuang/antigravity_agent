@@ -103,6 +103,10 @@ def find_csv_path(stock_id: str, trade_date: str | None) -> Path | None:
     return matches[-1] if matches else None
 
 
+def history_csv_path(snapshot_path: Path) -> Path:
+    return snapshot_path.with_name(f"{snapshot_path.stem}_history.csv")
+
+
 def build_initial_prompt(
     csv_path: Path,
     row: dict[str, str],
@@ -114,6 +118,7 @@ def build_initial_prompt(
 
     stock_id = str(row.get("代碼", "")).strip()
     stock_name = str(row.get("名稱", stock_id)).strip()
+    hist_path = history_csv_path(csv_path)
     if news_text:
         news_section = (
             "以下為系統已擷取的近期新聞（請在分析中引用，不可臆造未列出的新聞）：\n\n"
@@ -127,6 +132,7 @@ def build_initial_prompt(
         stock_name=stock_name,
         stock_id=stock_id,
         csv_path=str(csv_path),
+        history_csv_path=str(hist_path) if hist_path.exists() else None,
         news_section=news_section,
     )
     return f"使用者請求：{user_prompt}\n\n{suffix}\n"
@@ -151,8 +157,10 @@ def build_fix_prompt(
         f"新聞狀態：{news_note}\n\n"
         "修正要求：\n"
         "- 籌碼數字由系統表格自動產生，正文勿重複列數字\n"
+        "- 須同時參考快照 CSV、歷史 CSV 與區間摘要欄位\n"
         "- 僅「近期新聞與事件」使用 Markdown 表格\n"
-        "- 交叉對照、情境推演、次日觀察請用**文字條列**，不要用表格\n"
+        "- 交叉對照、情境推演、觀察重點請用**文字條列**，不要用表格\n"
+        "- 須含「近 N 日籌碼趨勢」章節，描述延續/轉折/背離\n"
         "- 補齊缺少的章節與免責聲明\n"
         "- 不可臆造新聞；僅能引用系統提供的新聞或註明缺少新聞\n"
         "- 不要加工作摘要或工具操作說明\n\n"

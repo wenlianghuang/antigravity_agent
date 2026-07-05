@@ -33,7 +33,7 @@ uv run --extra ui --extra podcast --extra tech python main.py chat
 ```
 
 ## Output（台股籌碼）
-- 執行 `tw-stock-report/fetch_chip_report.py` → `reports/stock/{日期}/tw_stock_{代碼}.csv`
+- 執行 `tw-stock-report/fetch_chip_report.py` → `reports/stock/{日期}/tw_stock_{代碼}.csv`（快照）+ `_history.csv`（近 N 日）
 - 聊天區僅顯示**簡短狀態**（股名、日期、檔案路徑），不列出籌碼數字
 - 背景 agy 完成後顯示 `.md` / `.pdf` 路徑
 

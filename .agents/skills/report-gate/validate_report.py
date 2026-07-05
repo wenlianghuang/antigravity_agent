@@ -25,11 +25,12 @@ MIN_BODY_CHARS = 120
 MIN_BULLETS = 2
 
 SECTION_CHECKS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("chip", "籌碼解讀", ("籌碼", "解讀")),
+    ("today_chip", "當日籌碼解讀", ("當日籌碼", "籌碼解讀")),
+    ("trend", "近 N 日籌碼趨勢", ("趨勢", "近")),
     ("news", "近期新聞與事件", ("新聞", "事件")),
     ("cross", "籌碼與新聞交叉對照", ("交叉", "對照", "背離", "一致")),
-    ("scenarios", "短線情境推演", ("情境推演", "情境", "下一個交易日")),
-    ("watch", "次日觀察重點", ("觀察", "次日")),
+    ("scenarios", "短中線情境推演", ("情境推演", "情境", "交易日")),
+    ("watch", "觀察重點", ("觀察",)),
     ("disclaimer", "免責聲明", ("免責",)),
 )
 
@@ -113,6 +114,24 @@ def validate_single_stock_report(
                     ValidationIssue(
                         "missing_news_note",
                         "未取得新聞時，報告應註明缺少新聞來源或僅依 CSV 分析",
+                    )
+                )
+            continue
+        if code == "trend":
+            if not (
+                _section_present(text, keywords)
+                and (
+                    "延續" in text
+                    or "轉折" in text
+                    or "背離" in text
+                    or "累計" in text
+                    or "區間" in text
+                )
+            ):
+                issues.append(
+                    ValidationIssue(
+                        "missing_trend_analysis",
+                        f"缺少必要內容：{label}（須描述延續/轉折/背離或區間趨勢）",
                     )
                 )
             continue
